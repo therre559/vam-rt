@@ -9,11 +9,11 @@ Fresh checkout, replace everything, push. In Git Bash or a terminal on the PC:
     # copy the CONTENTS of the VaMRT folder from the release zip into this folder (README.md at the root)
     git add -A
     git status                          # make sure pc/config.bat is NOT listed (only config.example.bat)
-    git commit -m "VaMRT 1.0: ARDY stream, prompter, Senses, Face, BVH Player v5.9, Hub var"
+    git commit -m "VaMRT 1.1"
     git push
 
 Then on GitHub: Settings -> make the repository public (the Hub page and the var's meta.json link to it), and under
-Releases -> Draft a new release, tag `v1.0`, attach `Gingersnap559.VaMRT.1.var` and the release zip, so people who do not use git have a
+Releases -> Draft a new release, tag `v1.1`, attach `Gingersnap559.VaMRT.2.var` and the release zip, so people who do not use git have a
 download button.
 
 If GitHub Desktop is easier: File -> Clone repository -> therre559/vam-rt; delete every file in the folder it made (not the .git
@@ -35,7 +35,7 @@ non-zero morph with its package name and each becomes a dependency.
 1. Resource Manager -> Add resource -> category *Plugins* (it is a plugin set with a demo scene; *Scenes* would hide it from
    the people it is for).
 2. Title: `VaMRT - real-time AI-driven NPC (NVIDIA ARDY + Voxta)`. Tag line: one sentence from HUB_POST.md.
-3. Upload `Gingersnap559.VaMRT.1.var` as the resource file. The Hub reads meta.json for the dependency list; check it shows Voxta,
+3. Upload `Gingersnap559.VaMRT.2.var` as the resource file. The Hub reads meta.json for the dependency list; check it shows Voxta,
    VoxtaTouchElite, AshAuryn 2022 pack 2, asco expressions and the NoStage3 hair, all as Hub-hosted.
 4. Overview: paste HUB_POST.md (the Hub uses BBCode-ish formatting; headings become bold lines, links stay links).
 5. Licence: CC BY (what meta.json says). External link: the GitHub repo. Mark it as a *prototype / work in progress* in the

@@ -1,5 +1,6 @@
+local/
+.claude/settings.local.json
 pc/config.bat
-pc/work/
-pc/ardy/
-pc/ardy2bvh/
+logs/
 __pycache__/
+voxta/settings_export/

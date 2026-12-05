@@ -89,6 +89,12 @@ if "--show-warnings" not in sys.argv:
     sys.stderr = _DropLines(sys.stderr)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import vamrt_log  # noqa: E402  (copies everything printed to C:\VaMRT\logs\stream_<time>.log)
+except ImportError:   # an incomplete install must not stop the stream; only the log file is lost
+    vamrt_log = None
+if vamrt_log is not None and __name__ == "__main__":
+    vamrt_log.start("stream")   # here, before the model imports, so their messages are in the file too
 import ardy_to_vam as a2v  # noqa: E402  (reuses ArdyGenerator, save_npz, rename_bvh_text, ...)
 try:
     import move_control  # noqa: E402  (typed moves)
@@ -103,6 +109,18 @@ try:
     import stream_extras  # noqa: E402  (pre-encoding, held-pose guard)
 except ImportError:      # without it the stream just runs as before
     stream_extras = None
+try:
+    import supervisor    # noqa: E402  (plan 02-07: the motion supervisor and the recovery ladder)
+except ImportError:      # without it the stream just runs as before: no verdicts, no SHADOW lines, no ladder
+    supervisor = None
+# 28 Nov, D-00f: guard switch hook (restructure only; plan 03-12 adds the modes)
+try:
+    import guard_switch as gsw  # noqa: E402  (every guard decision asks gsw.fire(...); in this copy it always says act)
+except ImportError:      # without it every guard acts as before (the stand-in says nothing: a missing-file warning would be new log text, plan 03-12 adds it)
+    class gsw:
+        @staticmethod
+        def fire(name, reason=None, episode=None):
+            return True
 
 PICKUP_DELAY = 0.10  # the VaM plugin polls every 0.1 s
 
@@ -179,6 +197,12 @@ def _joint_indices(model):
         return None
     try:   # the hips give her facing direction (optional: only the moves need them)
         idx["lhip"], idx["rhip"] = bi["LeftUpLeg"], bi["RightUpLeg"]
+    except Exception:
+        pass
+    try:   # arms and spine for the posture guard (optional)
+        idx["lhand"], idx["rhand"] = bi["LeftHand"], bi["RightHand"]
+        idx["lshoulder"], idx["rshoulder"] = bi["LeftArm"], bi["RightArm"]
+        idx["hips"] = bi["Hips"]
     except Exception:
         pass
     return idx
@@ -300,6 +324,29 @@ class Streamer:
         except Exception:
             return False
 
+    def inverted_detail(self, output, margin=0.15):
+        """28 Nov, D-00f: rewiring only; every guard acts as before (the switch: plan 03-12, D-03a). The same test as is_inverted, but returns the
+        numbers for the worst frame: None when the chunk is not upside down, else 'feet <d> m above the head at frame <k> (head <h> m, feet <f> m,
+        hips <p> m)' (hips left out when the skeleton has no hips). Prints nothing; the hook's reason lambda is the only caller."""
+        if not self.idx:
+            return None
+        try:
+            import numpy as np
+
+            pj = np.asarray(output["posed_joints"])[0]  # [T, J, 3]
+            head = pj[:, self.idx["head"], 1]
+            feet = np.minimum(pj[:, self.idx["rfoot"], 1], pj[:, self.idx["lfoot"], 1])
+            above = feet - head
+            k = int(above.argmax())
+            if not bool((above > margin).any()):
+                return None
+            text = f"feet {float(above[k]):.2f} m above the head at frame {k} (head {float(head[k]):.2f} m, feet {float(feet[k]):.2f} m"
+            if "hips" in self.idx:
+                text += f", hips {float(pj[k, self.idx['hips'], 1]):.2f} m"
+            return text + ")"
+        except Exception:
+            return None
+
     def rollback(self):
         """Undo the chunk that was just generated (history, anchor), as if it never happened."""
         if self._backup is not None:
@@ -323,7 +370,8 @@ class Streamer:
     def end_chunk(self, hold, settled, pose=None):
         """Call after the steps. `settled` = the pose has been (nearly) still for long enough: save it.
         `pose` = the joints of this chunk's last frame, kept to notice if later chunks wander off."""
-        if hold and settled and self.anchor is None and self.motion is not None:
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if hold and settled and self.anchor is None and self.motion is not None and gsw.fire('hold_anchor', lambda: "still long enough to anchor"):
             self.anchor = self.motion.clone()
             self.anchor_pose = pose
 
@@ -558,7 +606,7 @@ def _swap_in(tmp_path, final, tries=50, delay=0.02):
     raise err
 
 
-def export_chunk(output, fps, text, args, stem):
+def export_chunk(output, fps, text, args, stem, keep_move=False):
     """Arrays -> BVH (in-process) -> rename joints -> atomic write of latest_vam.bvh. Returns seconds taken."""
     import numpy as np
 
@@ -586,6 +634,19 @@ def export_chunk(output, fps, text, args, stem):
     if args.keep:
         with open(out_dir / f"{stem}.bvh", "w", newline="") as f:
             f.write(body)
+    if keep_move:
+        # --keep-moves: the chunks of each walk, as generated, so a strange gait can be looked at afterwards (is it in ARDY's motion
+        # or added in VaM?). Newest 400 files only: a walk is 10-20 chunks, 12 KB each.
+        try:
+            mdir = out_dir / "moves"
+            mdir.mkdir(exist_ok=True)
+            with open(mdir / f"{time.strftime('%H%M%S')}_{stem}.bvh", "w", newline="") as f:
+                f.write(body)
+            old_files = sorted(mdir.glob("*.bvh"), key=lambda q: q.stat().st_mtime)[:-400]
+            for q in old_files:
+                q.unlink()
+        except OSError:
+            pass
     return time.time() - t0
 
 
@@ -605,6 +666,10 @@ class State:
         self.reset = False
         self.set_time = time.monotonic()
         self.fresh = False  # True until the first chunk of a newly set plan has been taken
+        self.last_steps = [list(x) for x in steps]
+        # 27 Nov (the owner's request): the world link's pose retry asks for ONE line to be started again although it equals the plan in effect:
+        # (line text, time.time() of the ask), or None. apply_line uses it up. See REAPPLY_MAX_AGE_S.
+        self.reapply = None
 
     def raw(self):
         """The plan text while the plan is still in effect. Once a timed plan has played out (only its final
@@ -624,9 +689,19 @@ class State:
                 return fb
             return None
 
+    def peek_fallback(self, prompt):
+        """28 Nov, D-00f: rewiring only; every guard acts as before (the switch: plan 03-12, D-03a). What swap_fallback would switch to now, or
+        None, without popping the fallback or touching the plan. Only the no-motion watchdog's reason lambda calls it."""
+        with self.lock:
+            fb = self.fallbacks.get(prompt)
+            if fb and self.plan and self.plan[0][0] == prompt:
+                return fb
+            return None
+
     def set_plan(self, steps, raw, free=False, fallbacks=None):
         with self.lock:
             self.fallbacks = dict(fallbacks or {})
+            self.last_steps = [list(x) for x in steps]    # 21 Nov: kept so a pose the model ignored can be asked for again
             self.plan = [list(x) for x in steps]
             self.had_timed = any(n is not None for _, n in steps)
             self._raw = raw
@@ -687,7 +762,8 @@ class StandGuard:
             self.deep_n = 0
             return False
         if y < self.ref * frac:
-            self.deep_n += 1
+            # a fall (hips below half her height: 0.09 m against 0.94 on 21 Nov) counts double, so she is asked up after 2 chunks, not 4
+            self.deep_n += 2 if y < self.ref * 0.5 else 1
         else:
             self.deep_n = 0
         if self.deep_n >= chunks and now - self.deep_last >= cooldown:
@@ -710,6 +786,53 @@ class StandGuard:
         else:
             self.low_n = 0
         return False
+
+
+class PostureGuard:
+    """20 Nov: she stood for minutes with an arm across her face, hips at full height, the stream reporting a perfect anchored
+    'stands upright'. The stand guard only watches hip height; this one watches the pose. A plain standing hold may only be anchored
+    when both hands hang below the shoulders and the head is over the hips; if an anchored standing pose is not like that for
+    `chunks` chunks in a row the anchor is released, and if it still is not after `ask_after` more, the model is asked outright to
+    lower her arms. Nothing is watched while a real pose or an idle is playing."""
+
+    def __init__(self, idx, hand_margin=0.0, lean_max=0.30, chunks=3, ask_after=6, cooldown=20.0):
+        self.idx = idx or {}
+        self.hand_margin, self.lean_max, self.chunks, self.ask_after, self.cooldown = hand_margin, lean_max, chunks, ask_after, cooldown
+        self.ok = "lhand" in self.idx and "lshoulder" in self.idx and "head" in self.idx and "hips" in self.idx
+        self.bad_n, self.last_ask = 0, -1e9
+
+    def upright(self, pose):
+        """True when the pose reads as plain standing: hands below the shoulders, head over the hips."""
+        if not self.ok or pose is None:
+            return True
+        try:
+            i = self.idx
+            lh, rh = float(pose[i["lhand"]][1]), float(pose[i["rhand"]][1])
+            ls, rs = float(pose[i["lshoulder"]][1]), float(pose[i["rshoulder"]][1])
+            if lh > ls + self.hand_margin or rh > rs + self.hand_margin:
+                return False
+            head, hips = pose[i["head"]], pose[i["hips"]]
+            lean = math.hypot(float(head[0] - hips[0]), float(head[2] - hips[2]))
+            return lean <= self.lean_max
+        except Exception:
+            return True
+
+    def observe(self, pose, prompt, hold, anchored, now):
+        """Once per chunk. Returns 'release' when an anchored standing pose has been off for `chunks` chunks, 'ask' when it stays
+        off after the release, else None."""
+        if not self.ok or prompt != SAFE_PROMPT or not hold:
+            self.bad_n = 0
+            return None
+        if self.upright(pose):
+            self.bad_n = 0
+            return None
+        self.bad_n += 1
+        if anchored and self.bad_n >= self.chunks:
+            return "release"
+        if self.bad_n >= self.chunks + self.ask_after and now - self.last_ask >= self.cooldown:
+            self.bad_n, self.last_ask = 0, now
+            return "ask"
+        return None
 
 
 class RunawayGuard:
@@ -810,7 +933,8 @@ def watchdog(state, prompt, hold, speed, dead, dead_speed, dead_chunks):
         dead[:] = [prompt, 0]
         return None
     dead[:] = [prompt, dead[1] + 1 if dead[0] == prompt else 1]
-    if dead[1] >= dead_chunks:
+    # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+    if dead[1] >= dead_chunks and gsw.fire('dead_watchdog', lambda: f"'{prompt}' produced no movement for {dead[1]} chunks; fallback '{state.peek_fallback(prompt) or 'none: nothing would change'}'", episode=prompt):
         fb = state.swap_fallback(prompt)
         if fb:
             dead[:] = [None, 0]
@@ -818,15 +942,62 @@ def watchdog(state, prompt, hold, speed, dead, dead_speed, dead_chunks):
     return None
 
 
+def advance_sequence(state, prompt_file):
+    """The timed parts of a plan have played out and a sequence part is queued ("... | then=<line>"): write it to the prompt file, where the
+    watcher picks it up a moment later. Called by the worker right after state.take(), so this chunk is still generated from the part that
+    just ended. The supervisor is told, because its pose check counts from the moment the sit or lie wording is the one in effect (27 Nov,
+    sitting 1: see Watch.sequence_next)."""
+    if getattr(state, "plan_done", False):
+        state.plan_done = False
+        nxt = getattr(state, "after_plan", None)
+        if nxt:
+            state.after_plan = None
+            _write_prompt(prompt_file, nxt)
+            print(f"  next in the sequence: {nxt}")
+            watch = getattr(state, "watch", None)
+            if watch is not None:
+                watch.sequence_next(nxt, in_worker=True)
+
+
+def hold_chunk(watch, mover, pose, note):
+    """The text, root plan and note of one /test stall chunk. 27 Nov (sitting 1, stream log 16:53:01.697-16:53:08.8, move m13): the first hold
+    only swapped the chunk's text to the stand wording and dropped the root plan; her motion history carried her on at about 0.5 m per chunk
+    (ARDY x 3.56 -> 7.02) until she arrived, and the supervisor never saw a stall. Now the hold stops her the way the normal settle does
+    (move_control.MoveDriver._brake / _settle): the first chunk says STOP and puts a root point at the braking distance (v^2 / 2a ahead, the
+    point _brake aims for), the chunks after say stand and steer her onto that same fixed point. The driver is not touched (its goal stays the
+    move's goal, so the move is still in progress and not getting closer), which is what lets the supervisor's own stall verdict fire."""
+    ctl = move_control.ctl
+    fps = mover.fps
+    if watch.hold_pin is None:
+        scratch = move_control.MoveDriver(fps, max_accel=mover.max_accel)    # a throw-away driver: _brake sets ITS goal, never the real one's
+        scratch._brake(pose, 0.0)
+        watch.hold_pin = scratch.goal
+        if math.hypot(pose[3], pose[4]) > 0.25:                              # moving: STOP and a point to stop on (as _settle does above 1 m/s)
+            off = int(round(1.0 * fps))
+            plan = ctl.RootPlan([(off, scratch.goal[0], scratch.goal[1]), (off + int(fps), scratch.goal[0], scratch.goal[1])])
+            return move_control.STOP, plan, f"{note}  [TEST hold: braking from {math.hypot(pose[3], pose[4]):.1f} m/s to a stop on one point]"
+    plan = ctl.steer_plan((pose[0], pose[1]), (pose[3], pose[4]), pose[2], watch.hold_pin, mover.speed, fps, max_accel=mover.max_accel)
+    return move_control.STAND, plan, f"{note}  [TEST hold: stand wording, pinned to the point she was braked to]"
+
+
 def apply_typed_move(state, streamer, prompt, fresh, hold, open_ended, now=None):
     """A running typed move (/walk, /goto ...) overrides the text for this chunk and supplies a root plan; the normal prompt flow
     carries on underneath and takes over again when the move is over. Returns (prompt, plan, fresh, hold, open_ended)."""
     mover = getattr(state, "mover", None)
+    now = time.monotonic() if now is None else now
+    watch = getattr(state, "watch", None)       # plan 02-07: the motion supervisor (shadow by default), None without supervisor.py
     if mover is None or not mover.active:
+        if watch is not None:
+            watch.idle_chunk(state, now)        # the pose check after a move's sit or lie follow-up counts chunks here
         return prompt, None, fresh, hold, open_ended
     pose = streamer.root_pose()
-    mv = mover.next_chunk(pose, time.monotonic() if now is None else now)
+    if watch is not None:
+        # `now > deadline` is read BEFORE next_chunk: past the deadline the driver brakes by itself inside that call (move_control.py)
+        watch.before_chunk(state, pose, mover, now, now > mover.deadline)
+    mv = mover.next_chunk(pose, now)
     if mv is None:
+        if watch is not None:
+            watch.move_over()
         print(f"  move finished: {mover.result(pose)}; back to the normal prompts")
         pf = getattr(state, "prompt_file", None)   # the file said "/go ..." while she walked: make it say what she does now
         if hasattr(mover, "walk_text"):
@@ -841,6 +1012,10 @@ def apply_typed_move(state, streamer, prompt, fresh, hold, open_ended, now=None)
         streamer.drop_anchor()
         return prompt, None, fresh, hold, open_ended
     text, plan, note = mv
+    if watch is not None and watch.hold_active(mover):
+        # /test stall (typed by the owner, any mode): the driver was asked for the chunk and stays MOVING with its own clock and its own goal, but
+        # this chunk is the hold's: she is braked and kept on one point, so she makes no progress (see hold_chunk)
+        text, plan, note = hold_chunk(watch, mover, pose, note)
     print(f"  move: {note}  | ARDY pose x {pose[0]:.2f} z {pose[1]:.2f}, facing {math.degrees(pose[2]):.0f} deg")
     # a move is never a held pose and never open-ended, so neither the anchor nor the duration guard apply to it
     return text, plan, False, False, False
@@ -890,14 +1065,24 @@ def worker(streamer, args, state):
     step_gov = (stream_extras.StepGovernor(streamer.steps, args.steps_min)
                 if stream_extras is not None and args.steps_min > 0 and args.steps_min < streamer.steps else None)
     stand = StandGuard(tolerance=args.stand_guard)
+    posture = PostureGuard(streamer.idx)
     far_warn = 10.0         # warn when ARDY puts her this far from where the session started (it grows by 5 m each time)
     settled_prompt = None   # the last pose that really settled: where the duration guard sends her back to
+    player = None           # the VaM player's own account of stalls (BVHPlayer_VaMRT 6.0 status file)
+    if stream_extras is not None and hasattr(stream_extras, 'PlayerStatus') and getattr(args, 'player_file', None):
+        player = stream_extras.PlayerStatus(args.player_file, chunk_dur, args.playback_speed)
+        print(f"Player status: {args.player_file}  (stalls the player sees are logged beside each chunk)")
     while not state.stop:
         # start the next chunk early enough that it is ready when the current one ends
         remaining = est_end - time.monotonic()
         need = min(max(recent), chunk_dur) + args.margin + (0.6 if streamer.encoding else 0.0)
         if remaining > need:
             time.sleep(0.01)
+            continue
+        # the player holds at most 3 pending clips and drops the oldest beyond that (a lost 0.9 s of motion, a visible skip): while it
+        # already has two waiting, hold the next one back unless the estimate says playback is about to run out
+        if player is not None and remaining > 0.25 and player.queued() >= 2:
+            time.sleep(0.02)
             continue
         with state.lock:
             if state.reset:
@@ -908,13 +1093,7 @@ def worker(streamer, args, state):
                 if freezer is not None:
                     freezer.release()
         prompt, fresh, hold = state.take()
-        if getattr(state, "plan_done", False):
-            state.plan_done = False
-            nxt = getattr(state, "after_plan", None)
-            if nxt:
-                state.after_plan = None
-                _write_prompt(args.prompt_file, nxt)
-                print(f"  next in the sequence: {nxt}")
+        advance_sequence(state, args.prompt_file)
         open_ended = hold               # the last part of the plan: "until changed"
         hold = hold and not state.free  # from here on `hold` means "may be anchored"
         prompt, move_plan, fresh, hold, open_ended = apply_typed_move(state, streamer, prompt, fresh, hold, open_ended)
@@ -950,7 +1129,8 @@ def worker(streamer, args, state):
                 pieces.append(piece)
             t_gen = time.time() - t0
             merged = concat_chunks(pieces, tkeys)
-        if not args.allow_inverted and streamer.is_inverted(merged):
+        # 28 Nov, D-00f: rewiring only; every guard acts as before (the switch: plan 03-12, D-03a)
+        if not args.allow_inverted and streamer.is_inverted(merged) and gsw.fire('upside_down', lambda: streamer.inverted_detail(merged) or '', episode=prompt):
             streamer.rollback()  # forget this chunk; the model carries on from the last safe pose
             blocked += 1
             action = recover_from_block(state, streamer, blocked, args.prompt_file)
@@ -967,10 +1147,14 @@ def worker(streamer, args, state):
             continue
         blocked = 0
         speed = joint_speed(merged, fps)
+        # plan 02-07, 27 Nov 17:55:41: what this chunk's own motion accounts for, for the supervisor's jump test (supervisor.JUMP_MARGIN). The
+        # supervisor reads it at the start of the NEXT worker chunk, when root_pose() is the end of this one. Chunk seconds = seconds of motion.
+        state.chunk_speed, state.chunk_seconds = speed, steps_per_file * streamer.out_frames / fps
         if hold and prompt == SAFE_PROMPT and speed is not None and args.run_speed > 0 and speed > args.run_speed and not held \
                 and not (getattr(state, 'mover', None) is not None and state.mover.active):
             run_n += 1
-            if run_n >= args.run_chunks:
+            # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+            if run_n >= args.run_chunks and gsw.fire('run_guard', lambda: f"{speed:.2f} m/s for {args.run_chunks} chunks while asked to stand still", episode=prompt):
                 run_n = 0
                 mv_r = getattr(state, 'mover', None)
                 ok_r, msg_r = (mv_r.stop(streamer.root_pose(), time.monotonic()) if mv_r is not None else (False, 'no mover'))
@@ -979,7 +1163,8 @@ def worker(streamer, args, state):
                     apply_line(streamer, state, 'A person stops walking and stands still. @2 >> ' + SAFE_PROMPT, chunk_dur, 2.0, 'run guard')
         else:
             run_n = 0
-        if guard.update(prompt, open_ended, speed, chunk_dur):
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if guard.update(prompt, open_ended, speed, chunk_dur) and gsw.fire('duration_guard', lambda: f"'{prompt}' kept moving for {args.runaway_seconds:.0f} s without settling; would go back to '{settled_prompt or SAFE_PROMPT}'", episode=prompt):
             fb = settled_prompt or SAFE_PROMPT
             print(f"  duration guard: '{prompt}' kept moving for {args.runaway_seconds:.0f}s without settling; "
                   f"going back to '{fb}'")
@@ -995,12 +1180,31 @@ def worker(streamer, args, state):
             root_y = float(merged["root_positions"][0, -1, 1])
         except Exception:
             root_y = None
-        if stand.observe(root_y, prompt, hold, streamer.anchored, speed):
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if stand.observe(root_y, prompt, hold, streamer.anchored, speed) and gsw.fire('stand_release', lambda: f"hip height {root_y:.2f} m against her usual {stand.ref:.2f} m", episode=prompt):
             print(f"  stand guard: the anchored standing pose is crouched (hip height {root_y:.2f} m against her usual {stand.ref:.2f} m); "
                   f"letting go of it so she can straighten up")
             streamer.drop_anchor()
             still_n, off_hist = 0, []
-        if stand.deep_crouch(root_y, prompt, hold, time.monotonic()):
+        pg = posture.observe(pose, prompt, hold, streamer.anchored, time.monotonic())
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if pg == "release" and gsw.fire('posture', lambda: "(release) a hand above the shoulder or a lean", episode=prompt):
+            print("  posture guard: the anchored standing pose is not upright (a hand above the shoulder or a lean); letting go of it")
+            streamer.drop_anchor()
+            still_n, off_hist = 0, []
+        elif pg == "ask" and gsw.fire('posture', lambda: "(ask) still not standing plainly", episode=prompt):
+            print("  posture guard: she is still not standing plainly; asking the model to lower her arms and stand upright")
+            fix_steps = [["A person lowers their arms and stands upright.", max(1, math.ceil(2.0 / chunk_dur - 1e-9))], [SAFE_PROMPT, None]]
+            streamer.prefetch(fix_steps[0][0])
+            state.set_plan(fix_steps, describe_plan(fix_steps))
+            streamer.drop_anchor()
+            still_n, off_hist = 0, []
+        try:
+            state.root_y = root_y     # the world link skips resting pairs while she is down (a prone chest gave VaM facing 170 deg)
+        except Exception:
+            pass
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if stand.deep_crouch(root_y, prompt, hold, time.monotonic()) and gsw.fire('deep_crouch', lambda: f"crouched for a while (hip height {root_y:.2f} m against {stand.ref:.2f} m)", episode=prompt):
             print(f"  stand guard: she has been crouched for a while (hip height {root_y:.2f} m against her usual {stand.ref:.2f} m); "
                   f"asking the model to stand up")
             up_steps = [["A person stands up.", max(1, math.ceil(2.0 / chunk_dur - 1e-9))], [SAFE_PROMPT, None]]
@@ -1013,7 +1217,7 @@ def worker(streamer, args, state):
             away = math.hypot(rs[0], rs[1])
             if away >= far_warn:
                 print(f"  NOTE: ARDY puts her {away:.1f} m from where this session started. With In Place OFF in the BVH Player she really is that far "
-                      f"away; with In Place ON only the animation travelled. /home walks her back; /reset puts her there at once (she snaps back).")
+                      f"away; with In Place ON only the animation travelled. /home walks her back; /reset restarts ARDY at its origin (with player v6.4 she stays where she stands on screen).")
                 far_warn = away + 5.0
             elif away < 5.0:
                 far_warn = 10.0
@@ -1034,7 +1238,8 @@ def worker(streamer, args, state):
                     print(fmsg)
                     off_hist = []
                     dev = None
-            if dev is not None and (sum(off_hist) >= 1 or dev > args.hold_release):
+            # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+            if dev is not None and (sum(off_hist) >= 1 or dev > args.hold_release) and gsw.fire('anchor_release', lambda: f"{dev:.2f} m off the anchored pose", episode=prompt):
                 print(f"  anchor released: the model keeps moving away from the anchored pose "
                       f"({dev:.2f} m off); generating freely again")
                 streamer.drop_anchor()
@@ -1042,7 +1247,8 @@ def worker(streamer, args, state):
                 still_n, off_hist = 0, []
         else:
             off_hist = []
-        if pose_guard is not None and pose_guard.update(prompt, hold, streamer.anchored, chunk_dur, released_now):
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if pose_guard is not None and pose_guard.update(prompt, hold, streamer.anchored, chunk_dur, released_now) and gsw.fire('pose_guard', lambda: f"'{prompt}' anchor released {args.pose_hold_releases}x", episode=prompt):
             print(f"  pose guard: '{prompt}' keeps coming apart (anchor released {args.pose_hold_releases}x); "
                   f"going back to standing before it flips")
             state.set_plan([[SAFE_PROMPT, None]], SAFE_PROMPT)
@@ -1055,14 +1261,30 @@ def worker(streamer, args, state):
         elif hold and not streamer.anchored:
             still_n = 0
         settled = bool(args.hold_settle) and still_n >= args.hold_settle
-        if settled and prompt == SAFE_PROMPT and not stand.ok_to_anchor(root_y):
-            settled = False     # do not freeze a crouch as her standing pose; wait until she has straightened up
+        # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+        if settled and prompt == SAFE_PROMPT and (not stand.ok_to_anchor(root_y) or not posture.upright(pose)) and gsw.fire('anchor_refusal', lambda: "crouched or not upright", episode=prompt):
+            settled = False     # do not freeze a crouch, or an arm across her face, as her standing pose; wait until she is plainly standing
+        # 21 Nov: a sit / lie / bend the freeze-hold is still waiting for is never anchored standing in the meantime (see FreezeHold.watching_drop)
+        if settled and freezer is not None and hasattr(freezer, "watching_drop") and freezer.watching_drop(prompt) and gsw.fire('anchor_refusal', lambda: f"waiting for the drop of '{prompt}'", episode=prompt):
+            settled = False
+            still_n = 0
         streamer.end_chunk(hold, settled, pose)
         if freezer is not None and not held:
             merged, fmsg = freezer.observe(merged, streamer, prompt, hold, chunk_dur)
             if fmsg:
                 print(fmsg)
                 still_n, off_hist = 0, []
+            # 21 Nov: a lie-down the model ignored outright (no drop at all in 20 s) is asked for once more from a clean start
+            gu = getattr(freezer, "last_giveup", None)
+            if gu:
+                freezer.last_giveup = None
+                steps_again = getattr(state, "last_steps", None)
+                # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+                if gu.get("retry") and steps_again and gsw.fire('lie_retry', lambda: f"'{gu['key']}' never started ({gu['drop'] * 100:.0f} cm)", episode=lambda: gu['key']):
+                    print(f"  retry: '{gu['key']}' never started ({gu['drop'] * 100:.0f} cm); asking for it once more")
+                    streamer.drop_anchor()
+                    state.set_plan(steps_again, state._raw, state.free, {})
+                    still_n, off_hist = 0, []
         if hold and streamer.anchored:
             settled_prompt = prompt   # she has really settled into this pose: it is a safe place to return to
         # a held pose: every chunk is generated from the anchor, so ease each one back onto the anchor pose (hold_blend.py)
@@ -1071,7 +1293,8 @@ def worker(streamer, args, state):
                 rest_frame = None
             elif rest_frame is None:
                 rest_frame = hold_blend.last_frame(merged)   # the chunk that just settled: the anchor ends on its last frame
-            if streamer.anchored and rest_frame is not None and hold_blend.small_wander(dev, args.hold_release):
+            # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+            if streamer.anchored and rest_frame is not None and hold_blend.small_wander(dev, args.hold_release) and gsw.fire('hold_blend', lambda: f"easing {dev:.2f} m back onto the anchor", episode=prompt):
                 merged = hold_blend.pull_to_pose(merged, rest_frame, args.hold_return)
                 pulled_prev = streamer.anchor
         seam = None
@@ -1089,7 +1312,9 @@ def worker(streamer, args, state):
         t_exp = None
         for attempt in range(5):  # the model's history already moved on, so a lost chunk means a jump
             try:
-                t_exp = export_chunk(merged, fps, prompt, args, f"{slug(prompt)}_{n:04d}")
+                _mvk = getattr(state, 'mover', None)
+                t_exp = export_chunk(merged, fps, prompt, args, f"{slug(prompt)}_{n:04d}",
+                                     keep_move=bool(getattr(args, 'keep_moves', False) and _mvk is not None and _mvk.active))
                 break
             except Exception as e:
                 print(f"  export error (attempt {attempt + 1}/5): {e}")
@@ -1099,6 +1324,20 @@ def worker(streamer, args, state):
             continue
 
         now = time.monotonic()
+        pnote, pcorr = player.poll() if player is not None else ("", 0.0)
+        if player is not None and isinstance(getattr(player, "last", None), dict):
+            try:        # plan 02-07: the player's "jumps" counter (clips that started far from where the last one ended) for the supervisor
+                state.player_jumps = int(player.last.get("jumps"))
+            except (TypeError, ValueError):
+                state.player_jumps = None
+        if player is not None and player.speed_changed:
+            player.speed_changed = False
+            chunk_dur = player.chunk_dur          # the player's slider is the clock for everything timed from here on
+            args.playback_speed = player.playback_speed
+        if pcorr > 0 and est_end:
+            # the player sat on its last frame for pcorr seconds: playback is that much further behind the file clock than the
+            # estimate thought, i.e. the next clip starts the moment it lands, not at est_end
+            est_end = min(est_end, now + PICKUP_DELAY)
         start_play = max(now + PICKUP_DELAY, est_end)
         gap = max(0.0, now + PICKUP_DELAY - est_end) if est_end else 0.0
         est_end = start_play + chunk_dur
@@ -1142,12 +1381,12 @@ def worker(streamer, args, state):
         if snap_off:
             heights += f", floor {snap_off:+.2f} m"
         # quiet by default so the screen isn't scrolling while you type: only log on news
-        if args.verbose or gap > 0.05 or slow or prompt != last_logged or n % 10 == 1:
+        if args.verbose or gap > 0.05 or slow or pnote or prompt != last_logged or n % 10 == 1:
             last_logged = prompt
             print(
                 f"  chunk {n}: gen {t_gen*1000:.0f} ms, export {t_exp*1000:.0f} ms"
                 f"{f', GAP {gap:.2f}s (playback ran dry)' if gap > 0.05 else ''}"
-                f"{', SLOW (close to the chunk length)' if slow else ''}"
+                f"{', SLOW (close to the chunk length)' if slow else ''}{pnote}"
                 f"{heights}{', anchored hold' if streamer.anchored else ''}{', held' if held else ''}  | '{prompt}'"
             )
         if seam is not None:
@@ -1164,6 +1403,8 @@ def worker(streamer, args, state):
                 bad_n = sum(1 for r, m in seam_log if r >= args.seam_ratio and m >= 0.005)
                 print(f"  seams over the last {len(seam_log)} chunks: median {misses[len(misses) // 2] * 100:.2f} cm, "
                       f"worst {misses[-1] * 100:.1f} cm, {bad_n} flagged (join {args.seam_ratio:g}x rougher than the chunk)")
+                if player is not None:
+                    print("  " + player.summary())
                 seam_log = []
 
 
@@ -1203,7 +1444,11 @@ def parse_plan(text, chunk_dur, default_seconds):
         if last:
             steps.append([prompt, None])
         else:
-            sec = min(seconds if seconds is not None else default_seconds, MAX_PART_SECONDS)
+            # 28 Nov, D-00f: rewiring only (the switch: plan 03-12). The one line that was min(asked, MAX_PART_SECONDS) is now the asked seconds and,
+            # when they are over the cap and the hook says act, the cap: the same seconds as before for every input (parse_plan's differential test).
+            sec = seconds if seconds is not None else default_seconds
+            if sec > MAX_PART_SECONDS and gsw.fire('part_cap', lambda: f"{sec:.0f} s part cut to {MAX_PART_SECONDS} s", episode=text):
+                sec = MAX_PART_SECONDS
             steps.append([prompt, max(1, math.ceil(sec / chunk_dur - 1e-9))])
     if steps and steps[-1][1] is not None:  # a trailing action with no hold state: just keep it
         steps[-1][1] = None
@@ -1255,8 +1500,28 @@ def describe_plan(steps):
     return "  >>  ".join(out)
 
 
+REAPPLY_MAX_AGE_S = 10.0   # an ask to start a line again is good for this long; the prompt file is read every 0.2 s, so it is used up within a second
+
+
+def take_reapply(state, line):
+    """True when the world link asked (state.reapply, set by its pose retry) for exactly this line to be started again. The ask is used up
+    here whatever the line is, and an ask older than REAPPLY_MAX_AGE_S is ignored, so one ask can never hold the duplicate-line rule open."""
+    lock = getattr(state, "lock", None)
+    if lock is not None:
+        with lock:
+            ask, state.reapply = getattr(state, "reapply", None), None
+    else:
+        ask, state.reapply = getattr(state, "reapply", None), None
+    if not ask:
+        return False
+    want, asked_at = ask
+    return want == line.strip() and 0.0 <= time.time() - asked_at <= REAPPLY_MAX_AGE_S
+
+
 def apply_line(streamer, state, line, chunk_dur, default_seconds, source):
-    """Parse a typed/file line into a plan, encode its prompts, and make it current."""
+    """Parse a typed/file line into a plan, encode its prompts, and make it current.
+    A line equal to the plan in effect is dropped ("already doing that"), except once when the pose retry asked for it again (take_reapply)."""
+    again = take_reapply(state, line)
     nxt = None
     if " | then=" in line and not line.lstrip().startswith("/"):   # v38: a sequence; the rest waits for this part to play out
         line, _, rest = line.partition(" | then=")
@@ -1267,11 +1532,17 @@ def apply_line(streamer, state, line, chunk_dur, default_seconds, source):
     if not steps:
         return False
     raw = describe_plan(steps) + ("  [free]" if free else "")
-    if raw == state.raw():
+    same = raw == state.raw()
+    again = again and same         # only an equal line needs the ask; for any other line it is just used up
+    # 28 Nov, D-00f: rewiring only (the switch: plan 03-12)
+    if same and not again and gsw.fire('repeat_drop', lambda: f"'{raw}' is the plan in effect already", episode=raw):
         if nxt:          # already doing this part: go straight on with the rest
             state.after_plan = None
             _write_prompt(getattr(state, "prompt_file", None), nxt)
             print(f"  next in the sequence: {nxt}")
+            watch = getattr(state, "watch", None)
+            if watch is not None:
+                watch.sequence_next(nxt)       # 27 Nov: the sit or lie wording is going to be the one in effect (see advance_sequence)
         return False
     if removed:
         print(f"  note: ignored '{removed}' in the prompt. Options like that go on the launch command, not in the prompt.")
@@ -1279,7 +1550,7 @@ def apply_line(streamer, state, line, chunk_dur, default_seconds, source):
     state.set_plan(steps, raw, free, fallbacks)
     state.after_plan = nxt
     state.plan_done = bool(nxt) and not any(n is not None for _, n in steps)   # a plain hold with a sequence: the rest follows at once
-    print(f"  prompt set ({source}): {raw}  (encoded in {dt*1000:.0f} ms)")
+    print(f"  prompt set ({source}{', started again by the pose retry' if again else ''}): {raw}  (encoded in {dt*1000:.0f} ms)")
     for prompt, _ in steps[1:]:
         streamer.prefetch(prompt)  # the hold state is needed a chunk or two from now
     for fb in fallbacks.values():
@@ -1311,7 +1582,15 @@ def prompt_file_watcher(streamer, state, path, chunk_dur, default_seconds):
                     state.after_move = opts.get("then") or None
                     mv0 = getattr(state, "mover", None)
                     if mv0 is not None and hasattr(mv0, "walk_text"):
-                        mv0.walk_text = opts.get("walk") or move_control.WALK
+                        # 21 Nov: a plain walk uses the lab-verified "walk.plain" wording when there is one (director_candidates.txt
+                        # has casual / relaxed / natural variants to rate against the stiff-armed, high-kneed default)
+                        plain = move_control.WALK
+                        try:
+                            import world_moves as _wm
+                            plain = _wm.verified_wording("walk.plain") or plain
+                        except Exception:
+                            pass
+                        mv0.walk_text = opts.get("walk") or plain
                         if opts.get("walk"):
                             streamer.prefetch(opts["walk"])
                     if cmd == "/reset":
@@ -1385,6 +1664,49 @@ MOVE_HELP = """Typed moves (ARDY world: metres, she starts at the origin facing 
 A move ends by itself on arrival, or after a timeout; the farthest one move may go is --max-move."""
 
 
+SUPERVISOR_HELP = """Motion supervisor (plan 02-07): it watches every move the world link starts (a request such as 'come here').
+  /recovery off|shadow|on   off: silent; shadow (default): prints '  SHADOW would: ...' and acts on nothing; on: the recovery ladder acts
+  /test stall [N]           brake her and hold her still for N chunks (default 8, at most 40) to force a stall; type it while a world-link move walks (any mode)
+  /test pose [off]          arm it before the request (or during the walk): the next sit or lie follow-up is replaced, once, by the stand wording
+                            to force a wrong pose (any mode); 'off' clears it"""
+
+
+def handle_supervisor_command(line, state):
+    """/recovery, /test stall N, /test pose [off]: the motion supervisor's switch and its two forced faults. Console only. Returns True if the line
+    was one of them (handled, even if refused)."""
+    parts = line.split()
+    cmd = parts[0].lower() if parts else ""
+    if cmd not in ("/recovery", "/test"):
+        return False
+    watch = getattr(state, "watch", None)
+    if watch is None:
+        print("  the motion supervisor is not installed (supervisor.py is missing next to this script)")
+        return True
+    if cmd == "/recovery":
+        if len(parts) != 2 or parts[1].lower() not in supervisor.MODES:
+            print(f"  recovery is {watch.mode}. usage: /recovery off|shadow|on")
+        else:
+            watch.set_mode(parts[1].lower())
+        return True
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    mover = getattr(state, "mover", None)
+    if sub == "stall":
+        try:
+            n = int(parts[2]) if len(parts) > 2 else None
+        except ValueError:
+            print("  usage: /test stall 8   (a whole number of chunks)")
+            return True
+        watch.test_stall(mover, n)
+    elif sub == "pose":
+        if len(parts) > 2 and parts[2].lower() != "off":
+            print("  usage: /test pose   or   /test pose off")
+        else:
+            watch.test_pose(mover, state, off=len(parts) > 2)
+    else:
+        print("  usage: /test stall [N]   /test pose [off]   (/supervisor for help)")
+    return True
+
+
 def handle_move_command(line, streamer, state):
     """Typed moves. Returns True if the line was one of them (handled, even if refused)."""
     parts = line.split()
@@ -1411,6 +1733,9 @@ def handle_move_command(line, streamer, state):
         return True
     if cmd == "/stop":
         ok, msg = mover.stop(pose, now)
+        watch = getattr(state, "watch", None)
+        if ok and watch is not None:
+            watch.user_stop()        # plan 02-07: her own /stop is not a fault of the stream: no verdict, no rung for that move
     elif cmd == "/home":
         ok, msg = mover.home(pose, now)
     elif cmd == "/speed":
@@ -1435,7 +1760,7 @@ def handle_move_command(line, streamer, state):
         print("  usage: /walk 3   /goto 2 4   /go 2 1   /home   /stop   (/moves for help)")
         return True
     if not ok and cmd == "/home" and "limit" in msg:
-        msg += ". Type /reset to put her back at the origin (she snaps back there)"
+        msg += ". Type /reset to restart ARDY at its origin (with player v6.4 she stays where she stands on screen)"
     if ok and cmd != "/stop" and math.hypot(pose[3], pose[4]) > 0.3:
         msg += "  (she is moving now: ARDY's pose is ahead of what is on screen, so this goal may be off; give moves while she stands)"
     print(f"  {'OK' if ok else 'refused'}: {msg}")
@@ -1475,6 +1800,10 @@ def main():
                    help="typed moves (/walk /goto /home): the farthest one move may ask for, metres (default 8, 0 = moves off)")
     p.add_argument("--max-home", type=float, default=60.0,
                    help="/home may come from this far away, metres (default 60); other moves are limited by --max-move")
+    p.add_argument("--recovery", choices=["off", "shadow", "on"], default="shadow",
+                   help="motion supervisor (plan 02-07): off = silent; shadow = prints '  SHADOW would: ...' for a stalled, looping, jumping or "
+                        "mis-ended move and acts on nothing (default); on = the recovery ladder acts (re-plan, stop and re-anchor, give up "
+                        "with 'MOVE FAILED'). /recovery off|shadow|on changes it while running")
     p.add_argument("--stand-guard", type=float, default=0.06,
                    help="the plain 'stands upright' hold is not frozen (anchored) when her hips are this fraction lower than her usual standing "
                         "height, and an anchored one that is gets released (default 0.06 = 6%%; 0 = off). Squats, sitting and other deliberate "
@@ -1505,6 +1834,9 @@ def main():
                    help="do not turn her toward you when you have stood off her front for a while (world link only)")
     p.add_argument("--no-ground-snap", action="store_true",
                    help="do not slide chunks down/up to keep her lowest joint on the floor (on by default: long walks make the root drift up)")
+    p.add_argument("--player-file", default=None,
+                   help="BVHPlayer_VaMRT 6.0's status file (Saves/PluginData/ardy_player.json); defaults to the file beside "
+                        "--world-file. The player's stalls are logged beside each chunk and correct the pacing clock.")
     p.add_argument("--world-file", default=None,
                    help="the scene file VaM-RT Senses writes (Saves/PluginData/vamrt_world.json): with Follow on in Senses she walks "
                         "to stay within reach of you; the prompter uses the same file for \"come here\" and \"walk to the bed\"")
@@ -1542,6 +1874,14 @@ def main():
     p.add_argument("--playback-speed", type=float, default=1.0, help="Match the player's Speed (%%)/100")
     p.add_argument("--postprocess", action="store_true")
     p.add_argument("--keep", action="store_true", help="Also keep every chunk as its own .bvh")
+    p.add_argument("--keep-moves", action="store_true",
+                   help="keep the chunks of every walk (out-dir\\moves, newest 400) so a strange gait can be examined afterwards")
+    p.add_argument("--free-walk", action="store_true",
+                   help="hand a lined-up far walk to the text alone (no root target). Off by default since 22 Nov: in three logs the "
+                        "text walk ran 1.2, 1.3 and 2.0 m/s on a 0.7 m/s walk, then stopped dead or had to brake hard")
+    p.add_argument("--no-free-walk", action="store_true",
+                   help="walk the whole way on the sliding waypoint at the set speed; never hand a lined-up walk to the text alone "
+                        "(22 Nov 14:59 log: the text walk ran 1.2 m/s for one chunk, then stood for two)")
     p.add_argument("--prompt-file", default=None,
                    help="Text file to watch: edit + save it to change the prompt (created if missing)")
     p.add_argument("--verbose", action="store_true", help="Log every chunk (default: only on news)")
@@ -1577,6 +1917,10 @@ def main():
     state = State(steps, describe_plan(steps) + ("  [free]" if free else ""), free)
     state.prompt_file = args.prompt_file
     state.facing = not args.no_facing
+    state.watch = supervisor.Watch(getattr(args, "recovery", "shadow")) if supervisor is not None else None    # plan 02-07: before the world link starts
+    if state.watch is not None:
+        print(f"Motion supervisor: {state.watch.mode} (it watches every move the world link starts and prints what it would do; "
+              f"it acts on nothing unless it is switched on)")
     state.mover = (move_control.MoveDriver(streamer.fps, speed=args.move_speed, max_move=args.max_move, max_accel=args.move_accel, max_home=args.max_home,
                                            **({'mode': args.move_mode} if 'mode' in move_control.MoveDriver.__init__.__code__.co_varnames else {}))
                    if (move_control is not None and args.max_move > 0) else None)
@@ -1590,6 +1934,11 @@ def main():
         print("NOTE: typed moves are unavailable: move_control.py was not found next to this script (run tools\\deploy.bat).")
     print(f"Starting prompt ({source}): {state.raw()}  (encoded in {(time.time()-t0)*1000:.0f} ms)")
 
+    try:
+        if move_control is not None:
+            streamer.prefetch(move_control.STOP)  # the mover's arrival wording: encoded once here, not 0.8 s into the first arrival
+    except Exception:
+        pass
     if stream_extras is not None and not args.no_prewarm:
         pw = args.prewarm_file or (str(Path(args.prompt_file).resolve().parent / 'wordings.txt') if args.prompt_file else None)
         if pw:
@@ -1597,6 +1946,8 @@ def main():
     t = threading.Thread(target=worker, args=(streamer, args, state), daemon=True)
     t.start()
 
+    if not getattr(args, 'player_file', None) and args.world_file:
+        args.player_file = os.path.join(os.path.dirname(args.world_file), "ardy_player.json")
     if args.world_file and stream_extras is not None and hasattr(stream_extras, 'follow_loop'):
         threading.Thread(target=stream_extras.follow_loop, args=(streamer, state, args.world_file, args.world_right_sign),
                          daemon=True).start()
@@ -1607,10 +1958,17 @@ def main():
                          daemon=True).start()
         print(f"Watching prompt file: {pf}  (edit the first line and save)")
     print(VERSION)
+    if state.mover is not None and hasattr(state.mover, "free_walk"):
+        state.mover.free_walk = bool(getattr(args, "free_walk", False)) and not getattr(args, "no_free_walk", False)
+        print("Free text walk: " + ("ON (--free-walk)" if state.mover.free_walk else "off; far goals are walked on the sliding waypoint at the set speed (--free-walk turns it back on)"))
+    if getattr(args, "keep_moves", False):
+        print(f"Keeping the chunks of every walk in {Path(args.out_dir) / 'moves'}")
     print("Type a prompt to change what the character does. /reset to restart, quit to exit.")
     if state.mover is not None:
         print("Moves (she must be standing still; needs In Place OFF in the BVH Player to travel): /walk 3  /goto 2 4  /go 2 1  /home  "
               "/stop  /speed 1.0  /accel 1.0  /where   (/moves for help)")
+    if state.watch is not None:
+        print("Motion supervisor: /recovery off|shadow|on  /test stall 8  /test pose [off]   (/supervisor for help)")
     while True:
         try:
             line = input("> ").strip()
@@ -1618,12 +1976,19 @@ def main():
             break
         if not line:
             continue
+        if vamrt_log is not None:
+            vamrt_log.note("> " + line)   # the console echoes typed text itself; this puts it in the log file
         if line.lower() in ("quit", "exit", "q"):
             break
         if line == "/reset":
             with state.lock:
                 state.reset = True
             print("  history cleared")
+            continue
+        if line.lower() == "/supervisor":
+            print(SUPERVISOR_HELP)
+            continue
+        if handle_supervisor_command(line, state):
             continue
         if handle_move_command(line, streamer, state):
             continue

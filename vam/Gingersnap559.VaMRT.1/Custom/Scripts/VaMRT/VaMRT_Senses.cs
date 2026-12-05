@@ -49,7 +49,7 @@ namespace VaMRT
     // -------------------------------------------------------------------------
     public class Senses : MVRScript
     {
-        private const string VERSION = "0.6.4";
+        private const string VERSION = "0.6.6";
         private const string DeliverySlot = "Context slot";
         private const string DeliverySecret = "Hidden chat message";
 
@@ -97,15 +97,18 @@ namespace VaMRT
         private JSONStorableString _snapshotText, _statusText, _debugText, _errorText;
 
         // body controllers
-        private FreeControllerV3 _hip, _chest, _head, _lThigh, _rThigh, _lFoot, _rFoot;
+        private FreeControllerV3 _hip, _chest, _head, _lThigh, _rThigh, _lFoot, _rFoot, _lToe, _rToe;
         private bool _resolved;
         private float _standHip = 0.9f;
-        // which way is forward is read off the thigh line, which can come out backwards depending on how the BVH was imported: the
-        // direction she actually walks settles it (hips moving against "forward" for a second flips the sign)
-        private float _faceSign = 1f, _faceAccum = 0f;
+        // which way is forward is read off the thigh line, which can come out backwards depending on how the BVH was imported.
+        // 0.6.5: the sign comes from her TOES (toe controls sit ahead of the ankles, so heel->toe is forward with no ambiguity),
+        // smoothed over a couple of seconds. Before 0.6.5 it was learned from the way she walked, and a 180-degree pivot (hips
+        // moving ~0.35 m/s sideways/backwards against the thigh line) kept flipping it: she turned to face you, the report said
+        // you were behind her again, she turned again (19 Nov log). Walking is only the fallback when the toe controls are missing.
+        private float _faceSign = 1f, _faceAccum = 0f, _toeAgree = 0f;
         private Vector3 _prevHip;
-        private float _prevHipTime = -1f;
-        private string _faceDebug = "facing sign: +1 (not yet confirmed by walking)";
+        private float _prevHipTime = -1f, _prevYaw = float.NaN, _yawRate = 0f;
+        private string _faceDebug = "facing sign: +1 (not yet confirmed)";
 
         // state
         private bool _ready;
@@ -365,6 +368,8 @@ namespace VaMRT
             _rThigh = Ctl("rThighControl");
             _lFoot = Ctl("lFootControl");
             _rFoot = Ctl("rFootControl");
+            _lToe = Ctl("lToeControl");
+            _rToe = Ctl("rToeControl");
             _resolved = _hip != null;
         }
 
@@ -390,17 +395,48 @@ namespace VaMRT
 
         private static Vector3 Flat(Vector3 v) { v.y = 0f; return v; }
 
+        // heel -> toe, both feet, flattened: which way her feet point (zero when the toe controls are missing)
+        private Vector3 ToeForward()
+        {
+            Vector3 t = Vector3.zero;
+            if (_lToe != null && _lFoot != null) t += Flat(_lToe.transform.position - _lFoot.transform.position);
+            if (_rToe != null && _rFoot != null) t += Flat(_rToe.transform.position - _rFoot.transform.position);
+            return t;
+        }
+
         private Vector3 LearnFacingSign(Vector3 hipPos, Vector3 raw)
         {
             float now = Time.time;
-            if (_prevHipTime >= 0f)
+            float dtAll = _prevHipTime >= 0f ? now - _prevHipTime : 0f;
+            // how fast the thigh line is swinging round (deg/s): no sign learning in the middle of a turn
+            float yaw = Mathf.Atan2(raw.x, raw.z) * 57.29578f;
+            if (!float.IsNaN(_prevYaw) && dtAll > 0.05f && dtAll < 2f)
+                _yawRate = Mathf.Abs(Mathf.DeltaAngle(_prevYaw, yaw)) / dtAll;
+            _prevYaw = yaw;
+            // 0.6.6: the chest's own forward decides the sign (the 20 Nov log still flipped during a pivot with the toes: both feet swing
+            // round in a turn). The chest turns with the body as one piece, so its forward is the steadiest reference the rig has;
+            // the thigh line still gives the precise direction. Toes are the fallback when there is no chest control.
+            Vector3 toes = Vector3.zero;
+            if (_chest != null) toes = Flat(_chest.transform.forward);
+            if (toes.sqrMagnitude < 0.09f) toes = ToeForward();
+            if (toes.sqrMagnitude > 0.0025f)      // a reference is there: it decides the sign
+            {
+                float agree = Vector3.Dot(toes.normalized, raw);        // +1 the reference points the way the thigh line calls forward
+                _toeAgree = Mathf.Lerp(_toeAgree, agree, Mathf.Clamp01(dtAll * 0.8f));   // ~2 s smoothing: a mid-step foot does not count
+                if (_toeAgree < -0.5f && _faceSign > 0f) { _faceSign = -1f; _faceDebug = "facing sign: -1 (her chest/toes point against the thigh line)"; }
+                else if (_toeAgree > 0.5f && _faceSign < 0f) { _faceSign = 1f; _faceDebug = "facing sign: +1 (her chest/toes agree with the thigh line)"; }
+                else if (_toeAgree > 0.5f) _faceDebug = "facing sign: +1 (confirmed by her chest)";
+                _prevHip = hipPos; _prevHipTime = now;
+                return raw * _faceSign;
+            }
+            if (_prevHipTime >= 0f)      // fallback (no toe controls): the way she walks, but never while she pivots
             {
                 float dt = now - _prevHipTime;
-                if (dt > 0.05f && dt < 2f)
+                if (dt > 0.05f && dt < 2f && _yawRate < 40f)
                 {
                     Vector3 v = Flat(hipPos - _prevHip) * (1f / dt);
                     float speed = v.magnitude;
-                    if (speed > 0.35f)
+                    if (speed > 0.5f)
                     {
                         float along = (v.x * raw.x + v.z * raw.z) / speed;   // +1 walking the way the thighs say is forward, -1 against it
                         _faceAccum = Mathf.Clamp(_faceAccum + along * dt, -3f, 3f);

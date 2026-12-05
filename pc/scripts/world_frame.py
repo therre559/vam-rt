@@ -18,21 +18,77 @@ def _wrap(a):
 
 
 class FrameFit:
-    def __init__(self, min_spread=0.5, max_pairs=12, max_residual=0.12, scale_range=(1.0, 1.0)):
+    def __init__(self, min_spread=0.5, max_pairs=12, max_residual=0.12, scale_range=(1.0, 1.0), known_s=None):
         self.pairs = []           # (ax, az, ah, vx, vz, vh)
+        # the handedness (mirror or not) is a property of the export, not of the session: once a session has settled it, the next
+        # sessions start with it known and two resting points (one short step) fix rotation and offset. 22 Nov: every fit so far
+        # came out mirrored; the three-step triangle existed only to tell a mirror from a rotation.
+        self.known_s = known_s
         self.min_spread = min_spread
         self.max_pairs = max_pairs
         self.max_residual = max_residual
         self.dropped = None       # the last point thrown out as an outlier (for the log)
+        self.dropped_n = 1
         # the BVH export is 1:1 with VaM metres (every good fit so far: scale 1.00), so the scale is fixed unless asked for: a free scale
         # let three lagged points be "fitted" with scale 0.68 and a 102-degree rotation in the 31 Oct evening test
         self.scale_range = scale_range
         self.s, self.theta, self.tx, self.tz, self.k = 1.0, 0.0, 0.0, 0.0, 1.0
         self.residual = None
         self.calibrated = False
+        # 27 Nov (sitting 1, stream log 16:35:15): these used to be created only when first needed (getattr), so reset() - which runs
+        # __init__ again - left them as they were. A "re-learned from scratch" after the second miss still had need_offset=True, and the
+        # next single resting pair installed an unmirrored 0-degree frame as if it were an offset re-learn (line 582: "rotated 0 deg ...
+        # over 1 points ... rotation kept"), 3.5 m from the truth. Every piece of state is set here, so reset() really starts over.
+        self.need_offset = False          # reanchor(): the next pair sets only the offset (rotation, mirror and scale are kept)
+        self.reanchored = False           # for describe(): the offset was just re-learned from one pair
+        self.moved_on_screen = 0          # for describe(): how many old pairs were dropped because she was moved by hand
+        self.offset_only = False          # the fit is ONE pair's offset on a kept (or facing-derived) rotation, not a fitted frame
+        self.facing_turn = None           # (old deg, new deg) when her facing replaced the kept rotation; the caller logs it once
+        self.rotation_from_facing = False  # the rotation in use came from her facing (one pair), not from two points
+
+    # 27 Nov (sitting 1): Senses' facing is noisy by about 10 deg, so a facing within this of the kept rotation is noise and the kept
+    # rotation stays; the hand move that mattered turned her 82 deg (-6 -> -88, log 16:34:41), far outside it.
+    FACING_AGREE_DEG = 25.0
 
     def reset(self):
-        self.__init__(self.min_spread, self.max_pairs, self.max_residual, self.scale_range)
+        self.__init__(self.min_spread, self.max_pairs, self.max_residual, self.scale_range, self.known_s)
+
+    def rotation_from_heading(self, ardy_heading, vam_heading):
+        """The rotation her heading implies for the current handedness (radians). With the mapping in _apply, a direction at heading h
+        (0 = +Z, growing towards +X) comes out at s*h - theta, so theta = s*h - f. Checked 27 Nov against the logged pairs: mirrored,
+        16:34:41 ardy -150 deg -> vam -122 deg gives 150 + 122 = 272 = -88 deg, the rotation the two-point fit found at 16:35:40.
+        (The self-test at the bottom adds theta instead; it never uses the heading, so it never noticed.)"""
+        return _wrap(self.s * float(ardy_heading) - float(vam_heading))
+
+    def take_facing_turn(self):
+        """(old deg, new deg) if the last pair made her facing replace the kept rotation, once; None otherwise."""
+        t, self.facing_turn = self.facing_turn, None
+        return t
+
+    def reanchor(self):
+        """She was moved on screen (dragged back to her mark, a scene reload) while ARDY stood still: the frame's mirror, rotation
+        and scale still hold, only the offset is wrong. Keep them; the next resting pair fixes the offset on its own - no steps.
+        22 Nov: every hand-placed retry cost a 90 s follow pause and a three-step recalibration."""
+        if not self.calibrated:
+            self.reset()
+            return False
+        self.pairs = []
+        self.calibrated = False
+        self.residual = None
+        self.need_offset = True
+        self.offset_only = False
+        return True
+
+    def to_dict(self):
+        return {"mirror": self.s < 0, "scale": self.k}
+
+    @staticmethod
+    def from_dict(d, **kw):
+        try:
+            s = -1.0 if d.get("mirror") else 1.0
+        except AttributeError:
+            return FrameFit(**kw)
+        return FrameFit(known_s=s, **kw)
 
     def add_pair(self, ardy_xz, ardy_heading, vam_xz, vam_heading):
         """Call only while she stands still (both sides agree then). Returns True if the pair was kept."""
@@ -42,34 +98,96 @@ class FrameFit:
             if math.hypot(p[0] - ax, p[1] - az) < self.min_spread and math.hypot(p[3] - vx, p[4] - vz) < self.min_spread:
                 # the same spot again: refresh it (she may have drifted a little) instead of adding a duplicate
                 self.pairs.remove(p)
+                # 27 Nov (sitting 1, 16:35:15 -> 16:35:31): while the fit is one pair's offset, the refresh is the ONLY pair, and _fit() on
+                # one pair switches the link off (calibrated = False) although its mirror, rotation and offset were fine: she stood
+                # 16 s on a good one-pair frame, was then "not learned yet" and took calibration steps. Refresh the offset instead.
+                if self.offset_only and not self.pairs:
+                    self.need_offset = True
                 break
+        # 22 Nov (14:48 recording): ARDY had not moved since the session started (0.01, 0.01) but she had been dragged across the room
+        # on screen, so the first resting pair was stale and the real one disagreed with it. The subset fit threw the stale point out,
+        # but only after a THIRD point - a 5.5 s extra calibration wait in the clip. The same ARDY spot with a VaM position that is
+        # clearly elsewhere can only mean she was moved by hand: everything taken before it is from the old placement, so drop it.
+        if self.pairs:
+            moved = [p for p in self.pairs
+                     if math.hypot(p[0] - ax, p[1] - az) < 0.3 and math.hypot(p[3] - vx, p[4] - vz) > 0.5]
+            if moved:
+                self.moved_on_screen = len(self.pairs)
+                self.pairs = []
+                if self.calibrated:
+                    # rotation and mirror still hold; only the offset is wrong (same as reanchor())
+                    self.calibrated, self.residual, self.need_offset = False, None, True
         self.pairs.append((ax, az, float(ardy_heading), vx, vz, float(vam_heading)))
         self.pairs = self.pairs[-self.max_pairs:]
+        if self.need_offset:
+            self._facing_check(ardy_heading, vam_heading)
+            rx, rz = self._apply(self.s, self.theta, 0.0, 0.0, ax, az, self.k)
+            self.tx, self.tz = vx - rx, vz - rz
+            self.residual, self.calibrated, self.need_offset = 0.0, True, False
+            self.reanchored = True
+            self.offset_only = True
+            return True
         self._fit()
         return True
 
+    def _facing_check(self, ardy_heading, vam_heading):
+        """One pair re-learns only the offset on the kept rotation - right when she was merely carried, wrong when she was turned as
+        well. Her facing says which: 27 Nov, sitting 1: the link kept -6 deg at 16:34:41 while her facing implied -88 (she had been
+        turned 82 deg by hand), and m6 missed by 3.5 m. If the facing agrees with the kept rotation within FACING_AGREE_DEG nothing
+        changes (the usual case, and the facing noise); if not, the facing's rotation is used for the next walk - the mirror stays, as
+        it is a property of the export, and one pair cannot tell it anyway. The next two-point fit replaces it either way."""
+        self.facing_turn = None
+        th =self.rotation_from_heading(ardy_heading, vam_heading)
+        if abs(_wrap(th - self.theta)) <= math.radians(self.FACING_AGREE_DEG):
+            return
+        self.facing_turn = (math.degrees(self.theta), math.degrees(th))
+        self.theta = th
+        self.rotation_from_facing = True
+
     def _fit(self):
         self._fit_pairs()
-        # one stale point (she was teleported between two readings, or the world file lagged) must not block the fit for good:
-        # with four or more points, drop the single point whose removal makes everything else line up, and forget it
-        if (not self.calibrated and len(self.pairs) >= 4 and self.residual is not None and self.residual > self.max_residual):
-            best = None
-            for i in range(len(self.pairs)):
-                trial = FrameFit(self.min_spread, self.max_pairs, self.max_residual)
-                trial.pairs = self.pairs[:i] + self.pairs[i + 1:]
-                trial._fit_pairs()
-                if trial.residual is not None and (best is None or trial.residual < best[1]):
-                    best = (i, trial.residual)
-            if best is not None and best[1] <= 0.5 * self.max_residual:   # only when the rest then agree closely: a real fit is 1-2 cm
-                self.dropped = self.pairs[best[0]]
-                self.pairs = self.pairs[:best[0]] + self.pairs[best[0] + 1:]
-                self._fit_pairs()
+        n = len(self.pairs)
+        if self.calibrated or n < 3:
+            return
+        # The points do not all agree. Usually one or two are wrong (a reading from before she was moved, a world file that lagged a
+        # fast walk, the frame itself changed after a /reset) and the rest line up to a centimetre. Find the largest set of points that
+        # agree with one rigid frame, preferring the newest when two sets are the same size, and drop the others. 21 Nov evening: the
+        # first two points of a session (taken around a 5 m free walk) disagreed with the eight that followed, and the old single-point
+        # drop could not recover; she stood "stuck" while ten points were refused.
+        best = None
+        hands = (self.known_s,) if self.known_s is not None else (1.0, -1.0)
+        for i in range(n):
+            for j in range(i + 1, n):
+                pi, pj = self.pairs[i], self.pairs[j]
+                if math.hypot(pi[0] - pj[0], pi[1] - pj[1]) < self.min_spread:
+                    continue
+                for hand in hands:
+                    trial = FrameFit(self.min_spread, self.max_pairs, self.max_residual, self.scale_range, known_s=hand)
+                    trial.pairs = [pi, pj]
+                    trial._fit_pairs()
+                    if trial.residual is None:
+                        continue
+                    inl = [k for k, p in enumerate(self.pairs)
+                           if math.hypot(*(a - b for a, b in zip(trial.ardy_to_vam(p[0], p[1]), (p[3], p[4])))) <= self.max_residual]
+                    score = (len(inl), sum(inl))      # most points, then the newest ones
+                    if best is None or score > best[0]:
+                        best = (score, inl)
+        if best is None or len(best[1]) < 3 or len(best[1]) == n:
+            return
+        keep = set(best[1])
+        gone = [p for k, p in enumerate(self.pairs) if k not in keep]
+        self.dropped = gone[-1]
+        self.dropped_n = len(gone)
+        self.pairs = [p for k, p in enumerate(self.pairs) if k in keep]
+        self._fit_pairs()
 
     def _fit_pairs(self):
         n = len(self.pairs)
         self.calibrated = False
         if n < 2:
             return
+        self.offset_only = False             # two or more points: the rotation and offset below are fitted, not kept or facing-derived
+        self.rotation_from_facing = False
         # handedness from the turning direction: with a mirror, heading changes have opposite signs
         votes = 0.0
         for i in range(n):
@@ -83,6 +201,8 @@ class FrameFit:
         # three or more spread-out points settle the handedness by fit alone; with fewer, the turning direction decides
         if n >= 3 and min(sols[1.0][4], sols[-1.0][4]) < 0.5 * max(sols[1.0][4], sols[-1.0][4]):
             s = 1.0 if sols[1.0][4] <= sols[-1.0][4] else -1.0
+        elif self.known_s is not None:
+            s = self.known_s
         th, tx, tz, k, res = sols[s]
         self.s, self.theta, self.tx, self.tz, self.k, self.residual = s, th, tx, tz, k, res
         spread = max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in self.pairs for q in self.pairs)
@@ -94,7 +214,7 @@ class FrameFit:
                 for m in range(j + 1, n):
                     a, b, c = self.pairs[i], self.pairs[j], self.pairs[m]
                     area = max(area, abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])))
-        decisive = abs(votes) >= math.radians(25) or area >= 0.06
+        decisive = abs(votes) >= math.radians(25) or area >= 0.06 or self.known_s is not None
         self.calibrated = spread >= self.min_spread and self.residual <= self.max_residual and decisive
 
     def _solve(self, s):
@@ -148,15 +268,30 @@ class FrameFit:
 
     def describe(self):
         note = ""
-        if self.dropped is not None:
+        if getattr(self, "moved_on_screen", 0):
+            n = self.moved_on_screen
+            self.moved_on_screen = 0
+            note = f" (she was moved by hand before this: {n} earlier point(s) from the old placement dropped)"
+            if self.rotation_from_facing:
+                note += "; the rotation is from her facing"
+            self.reanchored = False
+        elif getattr(self, "reanchored", False):
+            self.reanchored = False
+            note = (" (she was moved on screen: rotation from her facing, offset re-learned from where she stands now)"
+                    if self.rotation_from_facing else
+                    " (she was moved on screen: rotation kept, offset re-learned from where she stands now)")
+        elif self.dropped is not None:
             d = self.dropped
-            note = (f" (one odd point was ignored: ardy ({d[0]:.2f}, {d[1]:.2f}) -> vam ({d[3]:.2f}, {d[4]:.2f}), "
-                    f"probably a reading from before she was moved)")
+            dn = getattr(self, "dropped_n", 1)
+            which = "one odd point was" if dn == 1 else f"{dn} points that did not agree with the rest were"
+            note = (f" ({which} ignored, last: ardy ({d[0]:.2f}, {d[1]:.2f}) -> vam ({d[3]:.2f}, {d[4]:.2f}); "
+                    f"a reading from before she was moved, or a world file that lagged a fast walk)")
             self.dropped = None
+            self.dropped_n = 1
         if not self.calibrated:
             n = len(self.pairs)
             if n < 2:
-                return f"frame link: not calibrated yet ({n} point(s); she needs to have walked somewhere)"
+                return f"frame link: not calibrated yet ({n} point(s); she needs to have walked somewhere)" + note
             spread = max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in self.pairs for q in self.pairs)
             vspread = max(math.hypot(p[3] - q[3], p[4] - q[4]) for p in self.pairs for q in self.pairs)
             why = []
@@ -203,6 +338,8 @@ if __name__ == "__main__":
             vx, vz = FrameFit._apply(s_true, th_true, tx_true, tz_true, ax, az, k_true)
             vx += rng.uniform(-0.03, 0.03); vz += rng.uniform(-0.03, 0.03)
             vh = s_true * ah + th_true   # heading maps the same way (mirror flips the turning direction)
+            # 27 Nov: only the SIGN of heading changes is used here (the mirror vote), so this passes. The real mapping is s*h - theta
+            # (rotation_from_heading, checked on the logged pairs in pc/test/test_frame_link.py); do not copy this line for a facing check.
             f.add_pair((ax, az), ah, (vx, vz), vh)
         gx, gz = f.vam_to_ardy(*FrameFit._apply(s_true, th_true, tx_true, tz_true, 2.0, -1.0, k_true))
         ok = f.calibrated and f.s == s_true and abs(_wrap(f.theta - th_true)) < 0.05 and abs(gx - 2.0) < 0.1 and abs(gz + 1.0) < 0.1

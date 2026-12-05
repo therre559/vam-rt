@@ -1,0 +1,13 @@
+{
+  "values": {
+    "Embedding Model": "hf:Qdrant/all-MiniLM-L6-v2-onnx",
+    "ModelsDirectory": "SentenceTransformers",
+    "MaxQueryResults": "8",
+    "MinScore": "0.45",
+    "LexicalWeight": "0.4",
+    "PrefillMemoryWindow": "false",
+    "MaxMemoryWindowEntries": "8",
+    "ExpireMemoriesAfter": "5",
+    "MaxNewMemoriesPerTurn": "3"
+  }
+}

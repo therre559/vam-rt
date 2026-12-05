@@ -1,0 +1,49 @@
+{
+ "date": "2026-11-28",
+ "texts_tried": 101,
+ "variants_tried": 202,
+ "cache_folder": "<ARDY folder>\\.cache\\text_embeddings",
+ "cache_files": 13,
+ "matches": {
+  "6589a95b5c1bbb474747809cd9225b73165d1c56aeee09b9dcfe3e532042d337": "A person is walking.",
+  "7502771d69d7611ee40e8a461cbd77c53f69a563a1e688def5010d9d5277ca55": "A person jumps backwards.",
+  "a5355b6037bc6128f515d8e72be5446544bd3f272b34948563b01e6fa0eb1f08": "A person side steps to the right.",
+  "8c887a982c83bf34516123a14d4cbca1e094338e75916a33e1e4d256cfffb926": "A person is walking backwards.",
+  "63f11074c1fa0df355db5972e14997877ff28b1e36cbada478376217475ac98c": "A person is kicking with their right leg.",
+  "4a6d37ac29fb7451a28369e9ec1093585e5818f31b055cd33d43fec28a12318c": "A person is standing.",
+  "2a155a964f0a3d8da10e8997127989afe730a8c4a52883ee0392546603102802": "A person bows down and then stands upright."
+ },
+ "cannot_check": [
+  "ARDY's demo cache stores only the hash of each text, never the text: the 6 stored file(s) with no match cannot be traced to any wording, so they cannot serve as old output.",
+  "The stream keeps its encodings in memory only (Streamer._text_cache in ardy_stream.py, filled by _embed and by the start-up pre-encoding of wordings.txt; nothing is written to disk), so the 73 prompts of sitting 2 left no file to compare."
+ ],
+ "sources": {
+  "wordings.txt (the fixed set)": 101,
+  "lab_results.json (rated wordings)": 58,
+  "verified_prompts.json": 22,
+  "translation cache answers": 25,
+  "ARDY demo example prompts": 7
+ },
+ "stream_keeps_encodings_in_memory_only": {
+  "file": "pc/scripts/ardy_stream.py",
+  "lines": [
+   {
+    "line": 275,
+    "text": "self._text_cache = {}"
+   },
+   {
+    "line": 357,
+    "text": "hit = self.model._encode_text([key])"
+   },
+   {
+    "line": 360,
+    "text": "self._text_cache[key] = hit"
+   }
+  ],
+  "disk_writes_in_encoding_code": [],
+  "prewarm": {
+   "file": "pc/scripts/stream_extras.py",
+   "disk_writes": false
+  }
+ }
+}

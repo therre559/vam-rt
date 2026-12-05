@@ -1,0 +1,7 @@
+# Shell scripts must stay LF even where core.autocrlf=true (a CRLF script stops bash at the first "then\r"). Plan 01-03.
+*.sh text eol=lf
+# Batch files must reach Windows with CRLF also in the ZIP that GitHub serves (it is made from the stored LF text; 1.0 served
+# LF batch files that way). Checked 3 Dec: git archive applies this.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+READ_ME_FIRST.txt text eol=crlf

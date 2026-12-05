@@ -1,0 +1,13 @@
+{
+  "values": {
+    "Model": "eleven_v3_conversational",
+    "MultilingualModel": "eleven_v3_conversational",
+    "ThinkingSpeech": "Uh...\nUm...\nMm...\nHm...\nEr...\nOh...\nUh-huh...\nMhm...\nErm...\nHmm...\nOoh...",
+    "Affects": "happy\nplayful\nwarm\nsad\nnervous\nangry\ncold\ntired\ncurious\ngasp=decay(nervous)\nsigh=decay(tired)\nlaughs=decay(playful)\nwhispering\nmoaning=repeat([moaning, groan, breathing], 4..9)\npainfully=repeat([grunting, whincing, gasp], 5..8)\nwhiny\nresigned tone\ntimidly=repeat([stammers, flustered], 5..8)",
+    "UnrestrictedAffects": "false",
+    "OptimizeStreamingLatency": "3",
+    "OutputFormat": "mp3_44100_128",
+    "ShowLegacyVoices": "false",
+    "HistoryCleanupMode": "DeleteRequests"
+  }
+}

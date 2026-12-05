@@ -261,11 +261,47 @@ def stats(rows, dead_speed):
             "min_y": min(ys) if ys else 0.0, "dead": sum(1 for s in speeds if s < dead_speed)}
 
 
+def _first_line(path):
+    """First non-empty line of the prompt file ('' when it cannot be read). 28 Nov, D-09a: the seed handshake reads it."""
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
+            for ln in f:
+                if ln.strip():
+                    return ln.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def seed_handshake(args, wait=3.0):
+    """28 Nov, D-09a: with --seed N, ask the stream for the seed before each candidate (write '/seed N' to the prompt file) and wait, up to
+    `wait` seconds, until the stream has taken it: its watcher rewrites the file after a command, so the first line no longer starts with
+    '/seed'. The stream then clears its history and seeds every step from the candidate's own prompt on, so the same wording gives the
+    same motion on the same machine and settings. Does nothing without --seed. Returns True when taken (or not asked)."""
+    if getattr(args, "seed", None) is None:
+        return True
+    write_prompt(args.prompt_file, f"/seed {args.seed}")
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        time.sleep(0.1)
+        if not _first_line(args.prompt_file).startswith("/seed"):
+            return True
+    print(f"seed: the stream did not take /seed {args.seed} within {wait:g} s (is it the phase 3 stream?)")
+    return False
+
+
+def seed_off(args):
+    """28 Nov, D-09a: the lab hands the stream back unseeded when it ends (only when it asked for a seed)."""
+    if getattr(args, "seed", None) is not None:
+        write_prompt(args.prompt_file, "/seed off")
+
+
 def measure(args, metrics, wording, static=False):
     """Play one wording for args.seconds, then return its stats (None if the stream never answered).
     A static (held-pose) wording is played as the final held state, like the stream holds a pose."""
     n_want = max(1, math.ceil(args.seconds / 2.0))
     offset = metrics.size()
+    seed_handshake(args)       # 28 Nov, D-09a: a seeded try is asked for right before its wording is written (also on a replay)
     write_prompt(args.prompt_file, wording if static else f"{wording} @{args.seconds:g} >> {IDLE}")
     t0, got, want = time.time(), [], norm(wording)
     while time.time() - t0 < args.seconds + args.timeout:
@@ -326,7 +362,13 @@ def groups_from_file(path):
 
 def choose_groups(args):
     if args.prompts:
-        return groups_from_file(args.prompts)
+        out = groups_from_file(args.prompts)
+        if args.only:      # 22 Nov: --only used to be ignored with --prompts; a candidates file holds many groups
+            wanted = {x.strip() for x in args.only.split(",")}
+            out = [g for g in out if g[0] in wanted]
+            if not out:
+                raise SystemExit(f"Nothing in {args.prompts} matches --only {args.only}.")
+        return out
     names = list(SUITES) if args.suite == "all" else [s.strip() for s in args.suite.split(",")]
     out = []
     for n in names:
@@ -401,7 +443,11 @@ def main():
     ap.add_argument("--weak-speed", type=float, default=0.2,
                     help="A pick that averages less movement than this (m/s) asks for confirmation (plain dancing is ~0.5)")
     ap.add_argument("--list", action="store_true", help="List the suites and exit")
+    # 28 Nov, D-09a: so a lab comparison can tell a real change from random variation
+    ap.set_defaults(seed=None)   # --seed needs a stream with /seed, which is not in this release
     args = ap.parse_args()
+    if args.seed is not None and not 0 <= args.seed <= 2 ** 31 - 1:
+        ap.error("--seed must be an integer from 0 to 2147483647")
 
     if args.list:
         for name, groups in SUITES.items():
@@ -443,6 +489,11 @@ def main():
             print(f"        now:  {settings}")
             print("        They may behave differently now. Wordings already rated are skipped; add --redo to re-test them under")
             print("        the new settings (earlier ratings from other settings are not mixed into the pick).")
+    if args.seed is not None:
+        # 28 Nov, D-09a: a rating made under a seed is kept apart from the others (the same string is stored, compared and picked on), and
+        # the lab says what it will do
+        settings = (settings + f" seed {args.seed}").strip()
+        print(f"  Seed {args.seed}: each wording is asked for with /seed {args.seed} first (the stream must be the phase 3 stream)")
     print("  The stream is answering. Starting.\n")
 
     done, quit_now = 0, False
@@ -463,10 +514,21 @@ def main():
                 static = key.startswith("pose.")
                 st = measure(args, metrics, w, static)
                 if st is None:
-                    print("  The stream stopped answering; check its window. Saved what we have so far.")
-                    save_json(args.results, results)
-                    save_json(args.verified, verified)
-                    return 2
+                    # 22 Nov: a wording the stream REFUSES (an upside-down chunk is blocked and dropped - 'lies on their back'
+                    # on its second play) writes no numbers, and that used to end the whole session. Ask once, then move on.
+                    print("      no numbers came back for this one (the stream may have blocked the motion - see its window).")
+                    ans = ask("      rate anyway?  b bad | s skip | r replay | q quit > ")
+                    if ans == "r":
+                        done -= 1
+                        settle(args)
+                        continue
+                    if ans == "q":
+                        quit_now = True
+                        rating = None
+                        break
+                    rating = "bad" if ans == "b" else None
+                    st = {"avg": 0.0, "max": 0.0, "min_y": 0.0, "dead": 0, "n": 0}
+                    break
                 line = (f"      measured: avg {st['avg']:.2f} m/s, peak {st['max']:.2f}, lowest hips {st['min_y']:.2f}, "
                         f"{st['dead']} of {st['n']} chunks still")
                 print(line)
@@ -503,6 +565,7 @@ def main():
             save_json(args.verified, verified)
 
     write_prompt(args.prompt_file, IDLE)
+    seed_off(args)          # 28 Nov, D-09a: hand the stream back unseeded
     save_json(args.results, results)
     save_json(args.verified, verified)
     print("\nDone." if not quit_now else "\nStopped.")

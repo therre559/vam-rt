@@ -24,15 +24,17 @@ IDLE_POSE = "A person stands upright."
 GROUPS = {
     "idle.nod_slow":     (1.5, 3),
     "idle.listen":       (1.5, 4),
-    "idle.glance_back":  (1.3, 3),
+    "idle.glance_back":  (0.0, 3),   # 20 Nov: off by default - the model often makes it a half turn, and the facing guard then turns her back
     "idle.look":         (1.5, 4),
-    "idle.look_around":  (1.3, 4),
+    "idle.look_around":  (0.6, 4),   # rarer for the same reason
     "idle.shoulders":    (1.2, 3),
     "idle.shrug_tilt":   (0.9, 3),
     "idle.talk_hands":   (0.6, 4),
     "idle.hair":         (0.6, 3),
     "idle.stretch":      (0.4, 4),
     "idle.arms_cross":   (0.6, 4),
+    "idle.weight_shift": (1.5, 4),   # from director_candidates.txt: active once verified
+    "idle.look_still":   (1.2, 4),
 }
 AVOID_LAST = 4
 # groups that move her through the room: left out unless you list them in `allow`

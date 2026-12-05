@@ -24,24 +24,58 @@ BED_HEIGHT = 0.50        # the top of a mattress above its atom control; lying o
 HIP_ABOVE_SEAT = 0.09    # her BVH hips when seated on it (the 7 Nov chair hold was at 0.54 for a 0.45 seat)
 LAST_SEAT = None         # {"name", "hip_y", "seat_y"} after a seat plan, for the stream's freeze-hold; None after any other plan
 TURN_LINE = "A person turns around 180 degrees. @4 >> A person stands upright."
+_TURN_CACHE = {"t": 0.0, "line": TURN_LINE}
+
+
+def verified_wording(key):
+    """A wording ardy_lab verified under `key` (verified_prompts.json next to this file), or ''."""
+    import json, os
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verified_prompts.json")
+        with open(path, encoding="utf-8") as f:
+            w = json.load(f).get(key)
+        return w.strip() if isinstance(w, str) and w.strip() else ""
+    except Exception:
+        return ""
+
+
+def turn_line():
+    """The line that turns her to face the other way. If ardy_lab has verified an in-place pivot ("turn.pivot" in
+    verified_prompts.json, from director_candidates.txt) that is used; otherwise the walking 180 that always worked."""
+    import json, os, time
+    now = time.time()
+    if now - _TURN_CACHE["t"] < 30:
+        return _TURN_CACHE["line"]
+    _TURN_CACHE["t"] = now
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verified_prompts.json")
+        with open(path, encoding="utf-8") as f:
+            w = json.load(f).get("turn.pivot")
+        if isinstance(w, str) and w.strip():
+            _TURN_CACHE["line"] = f"{w.strip()} @4 >> A person stands upright."
+            return _TURN_CACHE["line"]
+    except Exception:
+        pass
+    _TURN_CACHE["line"] = TURN_LINE
+    return TURN_LINE
 STEP_M = 0.6         # one step
 MAX_MOVE = 7.5       # the stream refuses longer moves (--max-move 8)
 
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "couple of": 2, "few": 3}
 
-# "come here", "come closer", "come over here", "step closer to me", "walk up to me", "approach Todd", "get closer"
+# "come here", "come closer", "come over here", "step closer to me", "walk up to me", "approach Alex", "get closer"
 _TO_USER = re.compile(
     r"\b(?:come|walk|step|move|go|get)(?:s|es|ing)?\s+(?:on\s+)?(?:over\s+)?(?:here|closer|nearer|over here|to me|towards? me|up to me|next to me|over to me|"
-    r"closer to me|right up to me)\b|\b(?:sit|stand|be|get)(?:s|ing)?\s+(?:down\s+)?(?:next to|beside|by|near|with|close to)\s+me\b|\bapproach(?:es|ing)?\s+(?:me|him|her|todd|the user)\b|\b(?:come|walk|step|move)(?:s|ing)?\s+(?:over\s+)?(?:up\s+)?"
-    r"(?:to|towards?)\s+(?:him|her|todd|the user|you)\b|\bcloser\b", re.I)
+    r"closer to me|right up to me)\b|\b(?:sit|stand|be|get)(?:s|ing)?\s+(?:down\s+)?(?:next to|beside|by|near|with|close to)\s+me\b|\bapproach(?:es|ing)?\s+(?:me|him|her|alex|the user)\b|\b(?:come|walk|step|move)(?:s|ing)?\s+(?:over\s+)?(?:up\s+)?"
+    r"(?:to|towards?)\s+(?:him|her|alex|the user|you)\b|\bcloser\b", re.I)
 # "walk to the bed", "go over to the chair", "come sit on the sofa" (the approach part), "stand by the table", "go to the window"
 _TO_OBJECT = re.compile(
     r"\b(?:walk|go|come|move|step|head|stand|wander|stroll|saunter|strut|sashay|make[s]? (?:her|their|his) way|cross(?:es)? the room)(?:s|es|ing)?\s+(?:on\s+)?(?:over\s+)?(?:up\s+)?(?:to|towards?|next to|by|beside|near|over to)\s+"
     r"(?:the|that|this|my|your|her)\s+([a-z][a-z ]{1,30}?)(?=\s*(?:$|[.,!?;]|\band\b|\bthen\b|\bso\b|\bwhere\b))", re.I)
-# "step very close to Todd", "get right up next to him", "move close to me": a full approach, not one step; "very close" = closer than arm's reach
+# "step very close to Alex", "get right up next to him", "move close to me": a full approach, not one step; "very close" = closer than arm's reach
 _CLOSE_TO_USER = re.compile(
     r"\b(?:step|steps|stepping|move|moves|moving|come|comes|coming|get|gets|getting|walk|walks|walking|go|goes|going|stand|stands|standing)\s+"
-    r"(?:over\s+)?(?:(very|really|real|right|super|extra)\s+)?(?:close|near|up|up close|next)\s+(?:to|beside|by|next to|against)\s+(?:me|him|her|todd|the user|you)\b", re.I)
+    r"(?:over\s+)?(?:(very|really|real|right|super|extra)\s+)?(?:close|near|up|up close|next)\s+(?:to|beside|by|next to|against)\s+(?:me|him|her|alex|the user|you)\b", re.I)
 _VERY_CLOSE_STOP = 0.5
 
 _STEPS = re.compile(r"\b(?:take\s+)?(?:(\d+|a|an|one|two|three|four|five|six|couple of|few)\s+)?(?:big\s+|small\s+|little\s+|slow\s+|quick\s+|short\s+)?"
@@ -252,7 +286,7 @@ def named_place(request):
         if m:
             target = m.group(2) if rx is _ON_OBJECT else m.group(1)
             words = [w for w in re.split(r"[^a-z]+", target) if len(w) > 2 and w not in ("the", "and", "over", "there")]
-            if words and words[0] not in ("me", "him", "her", "todd", "user", "left", "right", "side", "front", "back", "way"):
+            if words and words[0] not in ("me", "him", "her", "alex", "user", "left", "right", "side", "front", "back", "way"):
                 return " ".join(words)
     return None
 
@@ -263,7 +297,11 @@ def named_place(request):
 LIE_HALF = [("bed", 0.95), ("couch", 0.8), ("sofa", 0.8), ("settee", 0.8), ("bench", 0.7), ("table", 0.8)]
 LIE_VIA = 1.0        # staging point this far beyond the foot edge
 LIE_STAND = 0.2      # where she stands before lying back, beyond the foot edge
-LIE_BACK = True      # she lies back (turns her back to the bed first); False if the model turns out to lie face down
+LIE_BACK = False     # 21 Nov: the model's "lies down on the ground" is FACE DOWN, head forward (she lay prone, head over the foot
+                     # of the bed, after turning her back to it). So: face the bed and lie forward onto it. Lying back (the turn
+                     # first, supine) switches on by itself once the lab has verified a "lie.back" wording (director_candidates.txt).
+LIE_SCOOT_FWD = 0.3  # the stream slides the held pose this far onto the mattress (prone: her hips already land past the edge; a body is ~1.7 m long on a ~1.9 m bed)
+LIE_SCOOT_BACK = 0.45
 
 
 def _lie_plan(obj):
@@ -285,8 +323,14 @@ def _lie_plan(obj):
     top = y if y >= 0.25 else y + BED_HEIGHT
     global LAST_SEAT
     LAST_SEAT = {"name": str(obj.get("name")), "kind": "lie", "top_y": round(top, 2)}
-    note = f"walks round to the foot of the {obj.get('name')}" + (", turns her back to it and lies back along it" if LIE_BACK else " and lies down along it")
-    return (f"/approach {stand[0]} {stand[1]} 0", note, "lie down", [TURN_LINE] if LIE_BACK else [], {"via": [via]})
+    back = LIE_BACK or bool(verified_wording("lie.back"))
+    LAST_SEAT["lie_dir"] = "back" if back else "forward"
+    LAST_SEAT["scoot"] = LIE_SCOOT_BACK if back else LIE_SCOOT_FWD
+    if back:
+        note = f"walks round to the foot of the {obj.get('name')}, turns her back to it and lies back along it"
+        return (f"/approach {stand[0]} {stand[1]} 0", note, "lie down on your back", [turn_line()], {"via": [via]})
+    note = f"walks round to the foot of the {obj.get('name')} and lies down forward along it (face down; the lab's lie.back wording, once verified, makes it a lie-back)"
+    return (f"/approach {stand[0]} {stand[1]} 0", note, "lie down", [], {"via": [via]})
 
 
 def _seat_plan(obj):
@@ -315,7 +359,7 @@ def _seat_plan(obj):
     global LAST_SEAT
     LAST_SEAT = {"name": str(obj.get("name")), "kind": "seat", "hip_y": round(seat_y + HIP_ABOVE_SEAT, 2), "seat_y": round(seat_y, 2)}
     # one planned move through the staging point in front of the seat (v39), then the turn; the sit is the then-request
-    return (f"/approach {round(stand[0], 2)} {round(stand[1], 2)} 0", note, "sit down", [TURN_LINE], {"via": [via]})
+    return (f"/approach {round(stand[0], 2)} {round(stand[1], 2)} 0", note, "sit down", [turn_line()], {"via": [via]})
 
 
 def move_for(request, world=None, right_sign=1.0):
@@ -377,12 +421,24 @@ def move_for(request, world=None, right_sign=1.0):
         target = m.group(1).strip()
         then = _then_request(t, m.end())
         words = [w for w in re.split(r"[^a-z]+", target) if len(w) > 2 and w not in ("the", "and", "over", "there")]
-        if not words or words[0] in ("me", "him", "her", "todd", "user", "left", "right", "side", "front", "back", "door", "way"):
+        if not words or words[0] in ("me", "him", "her", "alex", "user", "left", "right", "side", "front", "back", "door", "way"):
             m = None
         else:
             obj = _find_object(world, words)
             if obj is None:
                 return None   # the LLM / fast path can still make something of it (or nothing)
+            # "go to the chair and sit down" / "walk to the bed and lie down": the same plan as "sit on the chair" (round to the
+            # front, back to it, then sit), not a walk to the object followed by a sit facing it (20 Nov)
+            then_k = re.sub(r"^(?:sits?|sitting)\b", "sit", re.sub(r"^(?:lies?|lays?|lying|laying)\b", "lie", (then or "").strip().lower()))
+            if then_k.startswith("sit") and "yaw_deg" in obj and "x" in obj and "z" in obj:
+                seat = _seat_plan(obj)
+                if seat:
+                    return _routed(world, seat, obj)
+            if (then_k.startswith("lie") and "yaw_deg" in obj and "x" in obj and "z" in obj
+                    and (obj.get("lie") or any(k in str(obj.get("name", "")).lower() for k in ("bed", "couch", "sofa", "settee")))):
+                lie = _lie_plan(obj)
+                if lie:
+                    return _routed(world, lie, obj)
             g = _towards(float(obj.get("fwd", 0)), float(obj.get("right", 0)), OBJECT_STOP)
             if g is None:
                 return ("KEEP", f"she is already at the {obj.get('name')}")
@@ -465,31 +521,16 @@ def _step_n(t):
 
 
 if __name__ == "__main__":
-    WS = {"user": {"fwd": 3, "right": 0, "x": 0, "z": 3}, "objects": [{"name": "aptchair", "fwd": 2.0, "right": 1.0, "x": 2.0, "z": 0.0, "yaw_deg": 90.0, "sit": True}]}
-    r = move_for("sit down in that chair", WS)
-    assert r[0] == "/approach 2.25 0.0 0" and r[2] == "sit down" and "turns around" in r[3][0] and r[4]["via"] == [(3.1, 0.0)], r
-    assert LAST_SEAT == {"name": "aptchair", "kind": "seat", "hip_y": 0.54, "seat_y": 0.45}, LAST_SEAT
-    assert move_for("lie on the chair", WS)[0].startswith("/approach 2.0 0.0 0.55"), move_for("lie on the chair", WS)
-    print("ok  seat plan:", r[1])
-    W2 = {"user": {"fwd": 3.2, "right": -1.5, "dist": 3.5, "x": 1.0, "z": 4.0}, "objects": [{"name": "cyberpunkbed", "fwd": -1.0, "right": 1.8, "x": -2.0, "z": 0.5}]}
-    print("coords:", move_for("come here", W2), move_for("walk to the bed", W2), move_for("step closer", W2))
-    W = {"user": {"fwd": 3.2, "right": -1.5, "dist": 3.5},
-         "objects": [{"name": "cyberpunkbed", "fwd": -1.0, "right": 1.8, "sit": True, "lie": True},
-                     {"name": "chair", "fwd": 2.0, "right": 2.0, "sit": True}]}
-    cases = [
-        ("step forward", None, "/walk 0.6"), ("take three steps forward", None, "/walk 1.8"), ("step back", None, "/go -0.6 0"),
-        ("back up", None, "/go -1.2 0"), ("take a step to the left", None, "/go 0 -0.6"), ("come here", None, None),
-        ("come here", W, "/go"), ("come closer", W, "/go"), ("step closer", W, "/go"), ("walk to the bed", W, "/go -0.7"),
-        ("go over to the chair", W, "/go"), ("walk to the window", W, None), ("don't come closer", W, None),
-        ("dance for me", W, None), ("sit down", W, None), ("walk forward", None, None), ("come sit next to me", W, "/go"),
-        ("step very close to Todd", W2, "/approach 1.0 4.0 0.5"), ("steps closer to him", W2, "/approach 1.0 4.0"),
-        ("get right up next to me", W2, "/approach 1.0 4.0 0.5"), ("move close to you", W, "/go"), ("step very close to Todd", None, "/walk 0.6"),
-    ]
-    bad = 0
-    for req, w, want in cases:
-        got = move_for(req, w)
-        line = got[0] if got else None
-        ok = (want is None and line is None) or (want is not None and line is not None and line.startswith(want))
-        bad += not ok
-        print(("ok " if ok else "BAD"), f"{req!r:34} -> {got}")
-    raise SystemExit(bad)
+    # 28 Nov, research F5: the self-check that stood here expected "turns around" in the turn line, but the plan has used the verified turn.pivot
+    # wording ("A person turns on the spot to face the other way.") since 22 Nov, so python world_moves.py failed. The check is now
+    # pc/test/test_world_moves.py (fixtures and cases unchanged); this block runs it when the repo's test folder is next to the scripts folder.
+    import os
+    import sys
+    import unittest
+    _tests = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test")
+    if not os.path.isfile(os.path.join(_tests, "test_world_moves.py")):
+        print("world_moves self-check not run: pc/test/test_world_moves.py is not next to this scripts folder (the live copy has no tests)")
+        raise SystemExit(0)
+    sys.path.insert(0, _tests)
+    _result = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromName("test_world_moves"))
+    raise SystemExit(0 if _result.wasSuccessful() else 1)

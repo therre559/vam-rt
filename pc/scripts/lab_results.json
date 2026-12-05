@@ -298,6 +298,24 @@
     "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
     "when": "2026-10-08 17:16"
   },
+  "A person lies on their back.": {
+    "avg": 0.77,
+    "group": "lie.back",
+    "max": 1.519,
+    "min_y": 0.067,
+    "rating": "ok",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:30"
+  },
+  "A person lies on their side.": {
+    "avg": 0.347,
+    "group": "lie.side",
+    "max": 0.923,
+    "min_y": 0.364,
+    "rating": "ok",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:30"
+  },
   "A person looks around.": {
     "avg": 0.079,
     "group": "idle.look",
@@ -333,6 +351,15 @@
     "rating": "good",
     "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
     "when": "2026-10-08 17:17"
+  },
+  "A person pivots in place to face the opposite direction.": {
+    "avg": 0.213,
+    "group": "turn.pivot",
+    "max": 0.281,
+    "min_y": 0.951,
+    "rating": "good",
+    "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
+    "when": "2026-11-22 14:23"
   },
   "A person puts their hands on their hips.": {
     "avg": 0.009,
@@ -388,6 +415,15 @@
     "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
     "when": "2026-10-08 17:10"
   },
+  "A person strolls forward.": {
+    "avg": 0.599,
+    "group": "walk.plain",
+    "max": 0.968,
+    "min_y": 0.917,
+    "rating": "bad",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:32"
+  },
   "A person sways gently while standing.": {
     "avg": 0.009,
     "group": "idle.shift",
@@ -423,6 +459,15 @@
     "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
     "when": "2026-10-08 17:18"
   },
+  "A person turns on the spot to face the other way.": {
+    "avg": 0.327,
+    "group": "turn.pivot",
+    "max": 0.445,
+    "min_y": 0.94,
+    "rating": "ok",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:30"
+  },
   "A person turns their head to the side and then looks back.": {
     "avg": 0.201,
     "group": "idle.glance_back",
@@ -431,5 +476,32 @@
     "rating": "bad",
     "settings": "model=default horizon=40 history=40 steps=10 cfg_text=3",
     "when": "2026-10-08 17:16"
+  },
+  "A person walks forward at an easy, relaxed pace.": {
+    "avg": 0.128,
+    "group": "walk.plain",
+    "max": 0.346,
+    "min_y": 0.906,
+    "rating": "ok",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:32"
+  },
+  "A person walks forward casually with their arms swinging naturally.": {
+    "avg": 0.216,
+    "group": "walk.plain",
+    "max": 0.539,
+    "min_y": 0.904,
+    "rating": "good",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:31"
+  },
+  "A person walks forward naturally.": {
+    "avg": 0.852,
+    "group": "walk.plain",
+    "max": 1.625,
+    "min_y": 0.869,
+    "rating": "good",
+    "settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
+    "when": "2026-11-22 14:33"
   }
 }

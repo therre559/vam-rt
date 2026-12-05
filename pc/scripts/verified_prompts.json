@@ -1,4 +1,5 @@
 {
+  "_settings": "model=default horizon=40 history=40 steps=6 cfg_text=3",
   "dance.energetic": "A person dances energetically.",
   "dance.graceful": "A person dances with smooth, elegant movements.",
   "dance.plain": "A person dances.",
@@ -16,5 +17,9 @@
   "idle.shoulders": "A person rolls their shoulders.",
   "idle.shrug_tilt": "A person shrugs and tilts their head.",
   "idle.stretch": "A person stretches their arms above their head.",
-  "idle.talk_hands": "A person explains something, moving their hands expressively."
+  "idle.talk_hands": "A person explains something, moving their hands expressively.",
+  "lie.back": "A person lies on their back.",
+  "lie.side": "A person lies on their side.",
+  "turn.pivot": "A person turns on the spot to face the other way.",
+  "walk.plain": "A person walks forward casually with their arms swinging naturally."
 }

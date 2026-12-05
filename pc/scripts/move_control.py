@@ -17,8 +17,18 @@ import threading
 
 import ardy_control as ctl
 
+# 28 Nov, D-00f: guard switch hook (restructure only; plan 03-12 adds the modes)
+try:
+    import guard_switch as gsw  # noqa: E402  (every guard decision asks gsw.fire(...); in this copy it always says act)
+except ImportError:      # without it every guard acts as before (the stand-in says nothing: a missing-file warning would be new log text, plan 03-12 adds it)
+    class gsw:
+        @staticmethod
+        def fire(name, reason=None, episode=None):
+            return True
+
 WALK = "A person walks forward."
 STAND = "A person stands upright."
+STOP = "A person stops walking and stands still."   # the first settle chunk when she arrives with speed (the run guard's wording)
 
 MIN_SPEED, MAX_SPEED = 0.5, 1.6
 MIN_ACCEL, MAX_ACCEL = 0.5, 2.0
@@ -26,9 +36,10 @@ MIN_ACCEL, MAX_ACCEL = 0.5, 2.0
 
 class MoveDriver:
     IDLE, MOVING, SETTLING = "idle", "moving", "settling"
+    CARROT_S = 2.5     # seconds ahead the sliding waypoint sits on a far walk (inside the model's window; see next_chunk)
 
     def __init__(self, fps, speed=1.0, max_move=8.0, settle_chunks=2, done_radius=0.25, max_accel=1.0, max_home=60.0,
-                 staging=2.5, via_radius=0.6, free_walk=True, free_align_deg=15.0, free_min_dist=1.2, mode="sparse"):
+                 staging=2.5, via_radius=0.6, free_walk=True, free_align_deg=15.0, free_min_dist=1.8, mode="sparse"):
         self.mode = mode                        # sparse: one goal waypoint, the model plans the walk; dense: a planned path
         self.walk_text = WALK                   # the wording used while she walks (the stream sets a mood-coloured one per move)
         self.free_walk = free_walk              # walk by text (no root constraint) while lined up with the goal
@@ -54,6 +65,9 @@ class MoveDriver:
         self.braking = False
         self.deadline = 0.0
         self.settle_left = 0
+        self.free_now = False             # walking by text alone right now (see next_chunk)
+        self.free_block = 0               # chunks of constrained walking forced after a free walk that did not move her
+        self.free_last_dist = None
 
     @property
     def active(self):
@@ -77,7 +91,8 @@ class MoveDriver:
             return False, "that is not a number"
         limit = self.max_move if limit is None else limit
         dist = math.hypot(gx - pose[0], gz - pose[1])
-        if dist > limit:
+        # 28 Nov, D-00f: rewiring only (watch: plan 03-13). The episode is the goal asked for: self.goal is only set once the move is accepted.
+        if dist > limit and gsw.fire('move_limit', lambda: f"{dist:.1f} m is farther than the limit of {limit:g} m", episode=(gx, gz)):
             which = "--max-home" if limit == self.max_home and limit != self.max_move else "--max-move"
             return False, f"{dist:.1f} m is farther than the limit of {limit:g} m ({which})"
         if dist <= self.done_radius and not via:
@@ -91,6 +106,8 @@ class MoveDriver:
             self.label = label
             self.braking = False
             self.start_pose = tuple(pose)
+            self.free_now = False
+            self.free_block, self.free_last_dist, self.free_stall = 0, None, 0
             self.deadline = now + max(8.0, 3.0 * length / self.speed + 6.0)
         return True, f"{label}: {length:.1f} m to go at {self.speed:g} m/s"
 
@@ -147,22 +164,87 @@ class MoveDriver:
                 self.via.pop(0)
             dist = math.hypot(self.goal[0] - x, self.goal[1] - z)
             expired = now > self.deadline
-            if (dist <= self.done_radius and not self.via) or (expired and self.braking):
+            speed_now = math.hypot(pose[3], pose[4])
+            # 22 Nov (14:48 recording): at 0.7-1 m/s she reached the goal mid-chunk, walked on through it (x 3.14 -> 3.64) and the next
+            # chunk's goal waypoint yanked her back (-> 3.56): the "back tracked a few times" in the clip. Within the distance she
+            # covers in about 0.7 s, the right move is to STOP where she is, not to aim at the point again. Standing, 25 cm still counts.
+            # 28 Nov, D-00f: rewiring only (watch: plan 03-13): the speed-widened radius and the settle on arrival ask the hook; the plain radius is what
+            # a switched-off arrival_radius would leave. Asked only while she moves (at a standstill there is no widening to decide on).
+            arrive = (self.done_radius if speed_now < 0.3 or not gsw.fire('arrival_radius', lambda: f"would end the move {max(self.done_radius, min(0.6, speed_now * 0.7)):.2f} m from the goal at {speed_now:.1f} m/s",
+                episode=self.goal) else max(self.done_radius, min(0.6, speed_now * 0.7)))
+            if (dist <= arrive and not self.via and gsw.fire('move_settle', lambda: f"{self.settle_chunks} settle chunks after arriving at {speed_now:.1f} m/s", episode=self.goal)) or (expired and self.braking):
                 self.state = self.SETTLING
                 self.settle_left = self.settle_chunks
                 return self._settle(pose)
-            if expired:                          # far too long: brake instead of walking on
+            # 28 Nov, D-00f: rewiring only (watch: plan 03-13); expired and self.deadline are computed as before (the Phase 2 watcher's deadline verdict reads them)
+            # (the reason says how far past the deadline she is: how long it was planned for is not kept anywhere, and a new attribute would be a change)
+            if expired and gsw.fire('move_deadline', lambda: f"the move has run past its deadline ({now - self.deadline:.0f} s over)", episode=self.goal):   # far too long: brake instead of walking on
                 self._brake(pose, now)
                 dist = math.hypot(self.goal[0] - x, self.goal[1] - z)
-            if self.mode == "sparse" and not self.via and not self.braking:
-                secs = max(1.5, min(4.0, dist / self.speed + 1.0))   # a second for getting going: a 0.6 m goal in 1 s from standstill made her lunge and crouch
-                off = int(round(secs * self.fps))
-                plan = ctl.RootPlan([(off, self.goal[0], self.goal[1]), (off + int(self.fps), self.goal[0], self.goal[1])])
-                return self.walk_text, plan, f"{self.label}: {dist:.1f} m to go (goal in {secs:.1f} s, the model plans the walk)"
-            if self.free_walk and not self.via and not self.braking and dist > self.free_min_dist:
+            # 21 Nov (16:14 recording, arms flailing): a root waypoint is a HARD constraint - the root is overwritten and the body does
+            # what it must, every chunk, from a fresh target. Lined up with a far goal there is nothing to steer, so she walks by TEXT
+            # alone (the model's own gait, the one the lab wordings were rated on); the constraint comes back to turn her when she
+            # drifts off the line, and for the last stretch, to stop her on the spot. This branch existed but sat below the sparse
+            # one and never ran.
+            if self.free_block > 0:
+                self.free_block -= 1
+                self.free_now = False
+            # 22 Nov (13:57 log): from a standstill the text "walks forward" produced 22 s of standing and slowly turning before the
+            # constraint took over. The text walk is for a walk already under way: the first chunk or two are constrained (that gets
+            # her moving), and a free walk that stops moving her hands back to the constraint for a few chunks.
+            moving = speed_now > 0.25 or self.free_now
+            if self.free_now:
+                if self.free_last_dist is not None and self.free_last_dist - dist < 0.12:
+                    self.free_stall = getattr(self, "free_stall", 0) + 1
+                else:
+                    self.free_stall = 0
+                if self.free_stall >= 2:
+                    self.free_now, self.free_block, self.free_stall = False, 3, 0
+                    moving = False
+            self.free_last_dist = dist
+            if self.free_walk and not self.via and not self.braking and dist > self.free_min_dist and moving and self.free_block == 0:
                 err = (math.atan2(self.goal[0] - x, self.goal[1] - z) - pose[2] + math.pi) % (2 * math.pi) - math.pi
-                if abs(err) <= self.free_align:
-                    return self.walk_text, None, f"{self.label}: {dist:.1f} m to go, lined up: walking freely"
+                # hysteresis (16:30 log: free / free / planned / free / planned - every switch is a change of gait, felt as a stop
+                # every few steps; the facing estimate wobbles +-10 deg on its own). Free once within free_align; back to the
+                # constraint only when she has drifted past twice that.
+                limit = self.free_align * (2.0 if self.free_now else 1.0)
+                if abs(err) <= limit:
+                    self.free_now = True
+                    return self.walk_text, None, f"{self.label}: {dist:.1f} m to go, lined up: walking freely (no root constraint)"
+                self.free_now = False
+            if self.mode == "sparse" and not self.via and not self.braking:
+                # 21 Nov: far goals used to be asked for "in 4 s" whatever the distance (the cap kept the waypoint inside the model's
+                # window): 6.9 m in 4 s is a 1.7 m/s sprint that slows as she nears - the hair-flying, halting walk in the 15:57
+                # recording. Now a far goal is walked at the set speed: the waypoint is a CARROT, a point CARROT_S seconds ahead along
+                # the line to the goal at that speed, re-planned every chunk; the goal itself is the waypoint only for the last stretch.
+                reach = self.speed * self.CARROT_S
+                if dist > reach + 0.4:
+                    k = reach / dist
+                    cx, cz = x + (self.goal[0] - x) * k, z + (self.goal[1] - z) * k
+                    k2 = min(1.0, (reach + self.speed) / dist)
+                    nx, nz = x + (self.goal[0] - x) * k2, z + (self.goal[1] - z) * k2
+                    off = int(round(self.CARROT_S * self.fps))
+                    plan = ctl.RootPlan([(off, cx, cz), (off + int(self.fps), nx, nz)])
+                    return self.walk_text, plan, f"{self.label}: {dist:.1f} m to go, walking at {self.speed:.1f} m/s (the model plans the steps)"
+                # a second for getting going from a standstill (a 0.6 m goal in 1 s from standstill made her lunge and crouch); already
+                # walking, the goal is reached at the current pace - a 1 s slack on a 1.5 m stretch at 0.9 m/s put the waypoint 2.7 s
+                # out and she overshot it on the way (14:48 recording, see arrive above)
+                pace = max(self.speed, speed_now) if speed_now > 0.3 else self.speed
+                slack = 1.0 if speed_now < 0.3 else 0.3
+                secs = max(1.0 if speed_now >= 0.3 else 1.5, min(4.0, dist / pace + slack))
+                off = int(round(secs * self.fps))
+                pts = [(off, self.goal[0], self.goal[1]), (off + int(self.fps), self.goal[0], self.goal[1])]
+                paced = ""
+                if speed_now < 0.3 and dist > 0.8 and off >= 2 * int(self.fps):
+                    # 22 Nov (14:48, 14:59, 15:05 logs - the same pattern three times): from a standstill, with only the goal as a
+                    # target, the model stood for the first chunk and then covered 0.65 / 1.0 / 0.74 m in the next one, arriving at
+                    # 0.9-1.5 m/s: the lunge at the start of every calibration step. One more point half-way in time, a third of the
+                    # way in distance (she is still getting going then), tells it the pace without dictating the steps.
+                    half = off // 2
+                    pts.insert(0, (half, x + (self.goal[0] - x) * 0.35, z + (self.goal[1] - z) * 0.35))
+                    paced = ", paced"
+                plan = ctl.RootPlan(pts)
+                return self.walk_text, plan, f"{self.label}: {dist:.1f} m to go (goal in {secs:.1f} s{paced}, the model plans the walk)"
             # arrive_radius is tiny here on purpose: the planner's usual "stand still within 35 cm" would stop her short of a typed goal
             plan = ctl.steer_plan((x, z), (pose[3], pose[4]), pose[2], self.goal, self.speed, self.fps, max_accel=self.max_accel,
                                   arrive_radius=0.02, via=self.via, via_radius=self.via_radius)
@@ -190,7 +272,28 @@ class MoveDriver:
         if self.settle_left <= 0:
             self.state = self.IDLE
             return None
+        first = self.settle_left == self.settle_chunks
         self.settle_left -= 1
+        v = math.hypot(pose[3], pose[4])
+        if first and v > 0.25:
+            # 21 Nov (17:44 and 18:14 logs): arriving at 0.7-1.3 m/s, the old settle pinned her root where she stood AND asked for
+            # "stands upright" in the same chunk; twice the model answered with a collapse (hips at 0.09-0.13 m) that took the stand
+            # guard 5-15 s to undo. The first settle chunk now lets the text stop her, with no root constraint; the pin comes next chunk.
+            if v > 1.0:
+                # 22 Nov (15:05 log): a calibration step reached 1.5 m/s; the STOP text alone, with no root target, let the momentum
+                # carry her 1.3 m further at 1.7 m/s with her hips at 0.84 m - a leap (2.1 m walked for a 1.2 m step). At a walk the
+                # text alone stops her within 0.2-0.5 m, so that stays as it was; above 1 m/s she gets a point to stop ON: where a
+                # steady 1 s of braking ends (v/2 metres ahead, along the way she is moving), reached in 1 s and held.
+                d = 0.5 * v
+                if self.goal is not None:      # not past the goal if a firmer stop still reaches it (never firmer than 0.35 v)
+                    along = ((self.goal[0] - pose[0]) * pose[3] + (self.goal[1] - pose[1]) * pose[4]) / v
+                    d = max(0.35 * v, min(d, along))
+                sx, sz = pose[0] + pose[3] / v * d, pose[1] + pose[4] / v * d
+                off = int(round(1.0 * self.fps))
+                plan = ctl.RootPlan([(off, sx, sz), (off + int(self.fps), sx, sz)])
+                return STOP, plan, (f"settled: braking from {v:.1f} m/s to a stop {d:.1f} m ahead "
+                                    f"({self.settle_left} chunk(s) before control goes back to the normal prompts)")
+            return STOP, None, f"settled: stopping from {v:.1f} m/s ({self.settle_left} chunk(s) before control goes back to the normal prompts)"
         plan = ctl.steer_plan((pose[0], pose[1]), (pose[3], pose[4]), pose[2], (pose[0], pose[1]), self.speed, self.fps)
         return STAND, plan, f"settled, standing ({self.settle_left} chunk(s) before control goes back to the normal prompts)"
 

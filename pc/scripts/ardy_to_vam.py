@@ -17,6 +17,9 @@ Run from the ARDY folder with the `ardy` conda environment active:
 By default it uses the INT8 text encoder (pass --full-encoder to skip that).
 Output goes to --out-dir as <prompt>_<time>_vam.bvh, and a copy is also written as
 latest_vam.bvh (a fixed name, handy for automation later).
+
+For another program (Unreal Engine, Blender ...) add --keep-names: the joints keep ARDY's names (Hips, Spine,
+LeftArm ...) and the files are <prompt>_<time>_ardy.bvh and latest_ardy.bvh instead.
 """
 
 import argparse
@@ -197,14 +200,23 @@ def make_vam_bvh(gen, prompt, duration, args):
         with open(bvh, newline="") as f:
             text = f.read()
 
-    text, mapped, skipped = rename_bvh_text(text)
-    final = out_dir / f"{stem}_vam.bvh"
+    # 29 Nov (the owner: clips for Unreal Engine): --keep-names leaves the file as ardy2bvh wrote it (Hips, Spine, LeftArm ...) and
+    # names it _ardy, so a clip with ARDY's names is never called _vam or picked up as latest_vam.bvh. Off unless asked for:
+    # the VaM path below is unchanged, and the stream calls rename_bvh_text itself and never comes through here.
+    keep_names = getattr(args, "keep_names", False)
+    tag = "ardy" if keep_names else "vam"
+    if not keep_names:
+        text, mapped, skipped = rename_bvh_text(text)
+    final = out_dir / f"{stem}_{tag}.bvh"
     with open(final, "w", newline="") as f:
         f.write(text)
-    shutil.copy(final, out_dir / "latest_vam.bvh")
+    shutil.copy(final, out_dir / f"latest_{tag}.bvh")
 
     print(f"  {num_frames} frames ({duration}s) generated in {t_gen:.1f}s")
-    print(f"  renamed {len(mapped)} joints, left unmapped: {', '.join(skipped) or 'none'}")
+    if keep_names:
+        print("  kept ARDY's joint names (Hips, Spine, LeftArm ...): not renamed for VaM")
+    else:
+        print(f"  renamed {len(mapped)} joints, left unmapped: {', '.join(skipped) or 'none'}")
     print(f"  wrote {final}")
     return final
 
@@ -232,6 +244,9 @@ def main():
     p.add_argument("--checkpoints_dir", default=None)
     p.add_argument("--full-encoder", action="store_true", help="Use the full-precision encoder")
     p.add_argument("--keep-npz", action="store_true", help="Also keep the raw .npz files")
+    p.add_argument("--keep-names", action="store_true",
+                   help="Keep ARDY's joint names (Hips, Spine, LeftArm ...) instead of VaM's; writes <name>_ardy.bvh "
+                        "(for other programs, e.g. Unreal Engine)")
     args = p.parse_args()
 
     if not Path(args.converter).exists():

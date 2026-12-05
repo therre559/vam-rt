@@ -1,0 +1,50 @@
+[
+ {
+  "order": 1,
+  "wording": "A person puts their hands on their hips.",
+  "rating": "bad",
+  "group": "idle.arms",
+  "when": "2026-10-08 17:08",
+  "avg": 0.009
+ },
+ {
+  "order": 2,
+  "wording": "A person dances energetically.",
+  "rating": "good",
+  "group": "dance.energetic",
+  "when": "2026-10-01 15:33",
+  "avg": 0.501
+ },
+ {
+  "order": 3,
+  "wording": "A person stretches their arms above their head.",
+  "rating": "good",
+  "group": "idle.stretch",
+  "when": "2026-10-08 17:10",
+  "avg": 0.104
+ },
+ {
+  "order": 4,
+  "wording": "A person dances sensually.",
+  "rating": "bad",
+  "group": "dance.sexy",
+  "when": "2026-10-01 15:29",
+  "avg": 0.054
+ },
+ {
+  "order": 5,
+  "wording": "A person shifts their weight from one foot to the other.",
+  "rating": "bad",
+  "group": "idle.shift",
+  "when": "2026-10-08 17:05",
+  "avg": 0.007
+ },
+ {
+  "order": 6,
+  "wording": "A person shrugs and tilts their head.",
+  "rating": "good",
+  "group": "idle.shrug_tilt",
+  "when": "2026-10-08 17:14",
+  "avg": 0.119
+ }
+]

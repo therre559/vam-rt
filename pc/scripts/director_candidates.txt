@@ -1,0 +1,29 @@
+# Wordings worth verifying, taken as ideas from the prompt library of Scottcjn/ardy-director (AGPL; wordings only, no code).
+# Run with the stream and VaM up:   python scripts\ardy_lab.py --prompts scripts\director_candidates.txt --seconds 6
+# Rate g (good) / o (ok) / b (bad). Accepted groups are written to verified_prompts.json and used straight away:
+#   turn.pivot        -> the facing logic and the seat plans use it instead of "turns around 180 degrees" (an in-place pivot, no walk)
+#   idle.weight_shift, idle.look_still -> join idle life at once (quiet idles that do not turn her)
+#   step.side_left / step.side_right   -> typed moves later ("step to the side")
+#   walk.circle       -> purposeful wandering for the autonomy work
+turn.pivot | A person pivots in place to face the opposite direction.
+turn.pivot | A person turns on the spot to face the other way.
+idle.weight_shift | A person shifts their weight from foot to foot while standing.
+idle.weight_shift | A person shifts their weight from one foot to the other.
+idle.look_still | A person stands still and looks around.
+step.side_right | A person side steps to the right.
+step.side_left | A person side steps to the left.
+walk.circle | A person walks in a circle.
+
+# 21 Nov: lying variants ("lay on your back and spread your legs" had no wording)
+lie.back | A person lies on their back.
+lie.back2 | A person lies down on their back and rests.
+lie.spread | A person lies on their back with their legs apart.
+lie.spread2 | A person lies on their back and spreads their legs.
+lie.side | A person lies on their side.
+
+# 21 Nov: the planned walk ("come here", bed, chair) uses "A person walks forward." - stiff arms, high knees in the 16:04 recording.
+# Rate these; the one you save as walk.plain replaces it for every plain walk (a mood manner still wins when there is one).
+walk.plain | A person walks forward casually with their arms swinging naturally.
+walk.plain | A person walks forward at an easy, relaxed pace.
+walk.plain | A person strolls forward.
+walk.plain | A person walks forward naturally.

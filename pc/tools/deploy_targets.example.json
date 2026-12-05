@@ -1,0 +1,64 @@
+{
+  "layers": {
+    "stream": {
+      "source": "git",
+      "dest": "<ARDY_SCRIPTS>",
+      "files": [
+        {"src": "pc/scripts/ardy_control.py", "dst": "ardy_control.py"},
+        {"src": "pc/scripts/ardy_lab.py", "dst": "ardy_lab.py"},
+        {"src": "pc/scripts/ardy_stream.py", "dst": "ardy_stream.py"},
+        {"src": "pc/scripts/ardy_to_vam.py", "dst": "ardy_to_vam.py"},
+        {"src": "pc/scripts/bvh_replay.py", "dst": "bvh_replay.py"},
+        {"src": "pc/scripts/constraint_probe.py", "dst": "constraint_probe.py"},
+        {"src": "pc/scripts/director_candidates.txt", "dst": "director_candidates.txt"},
+        {"src": "pc/scripts/gait_metrics.py", "dst": "gait_metrics.py"},
+        {"src": "pc/scripts/guard_replay.py", "dst": "guard_replay.py"},
+        {"src": "pc/scripts/guard_switch.py", "dst": "guard_switch.py"},
+        {"src": "pc/scripts/hold_blend.py", "dst": "hold_blend.py"},
+        {"src": "pc/scripts/idle_candidates.txt", "dst": "idle_candidates.txt"},
+        {"src": "pc/scripts/idle_life.py", "dst": "idle_life.py"},
+        {"src": "pc/scripts/lab_results.json", "dst": "lab_results.json"},
+        {"src": "pc/scripts/mood_style.py", "dst": "mood_style.py"},
+        {"src": "pc/scripts/motion_prompter.py", "dst": "motion_prompter.py"},
+        {"src": "pc/scripts/move_control.py", "dst": "move_control.py"},
+        {"src": "pc/scripts/my_idle.txt", "dst": "my_idle.txt"},
+        {"src": "pc/scripts/stream_extras.py", "dst": "stream_extras.py"},
+        {"src": "pc/scripts/supervisor.py", "dst": "supervisor.py"},
+        {"src": "pc/scripts/vamrt_log.py", "dst": "vamrt_log.py"},
+        {"src": "pc/scripts/verified_prompts.json", "dst": "verified_prompts.json"},
+        {"src": "pc/scripts/world_frame.py", "dst": "world_frame.py"},
+        {"src": "pc/scripts/world_moves.py", "dst": "world_moves.py"}
+      ],
+      "note": "stream, prompter and helper scripts. run_text_encoder_server.py and get_gradio_theme.py run on the other PC and are not in this table. verified_prompts.json and lab_results.json are written live by ardy_lab.py: if they are refused, use --pull FILE first."
+    },
+    "face": {
+      "source": "git",
+      "dest": "<VAM_DIR>/Custom/Scripts",
+      "files": [
+        {"src": "vam/Gingersnap559.VaMRT.1/Custom/Scripts/VaMRT/VaMRT_Face.cs", "dst": "VaMRT_Face.cs"}
+      ],
+      "note": "reload the Face plugin in VaM after copying."
+    },
+    "bvh": {
+      "source": "git",
+      "dest": "<VAM_DIR>/Custom/Scripts",
+      "files": [
+        {"src": "vam/Gingersnap559.VaMRT.1/Custom/Scripts/VaMRT/BVHPlayer_VaMRT.cs", "dst": "BVHPlayer_VaMRT.cs"}
+      ],
+      "note": "reload the BVH Player plugin in VaM after copying. BVHPlayer_autoreload.cs in the same folder is a different file and is never touched."
+    },
+    "senses": {
+      "source": "git",
+      "dest": "<VAM_DIR>/Custom/Scripts/VaMRT",
+      "files": [
+        {"src": "vam/Gingersnap559.VaMRT.1/Custom/Scripts/VaMRT/VaMRT_Senses.cs", "dst": "VaMRT_Senses.cs"}
+      ],
+      "note": "reload the Senses plugin in VaM after copying."
+    },
+    "voxta": {
+      "source": "git",
+      "files": [],
+      "note": "nothing is copied for Voxta: import both scenario files from C:\\VaMRT\\voxta in the Voxta UI, then start a NEW chat."
+    }
+  }
+}

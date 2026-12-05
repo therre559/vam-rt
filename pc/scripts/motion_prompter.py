@@ -37,6 +37,10 @@ import urllib.request
 from pathlib import Path
 
 try:
+    import vamrt_log     # copies everything printed to C:\VaMRT\logs\prompter_<time>.log
+except ImportError:      # optional: without it there is only the console
+    vamrt_log = None
+try:
     import world_moves   # distance/place requests -> typed moves for the stream
 except ImportError:      # optional: without it "come here" is handled by seconds of walking as before
     world_moves = None
@@ -71,14 +75,14 @@ stands upright; sits in a chair; sits cross-legged on the floor; sits cross-legg
 knees; stands up from a chair; sits down; lies down on the ground; squats down; kneels on one knee; bends over and touches their toes; walks
 forward; turns around 180 degrees; waves with their right hand; stretches their arms overhead; dances (activity).
 
-CANNOT DO: emotions and facial expressions, upside-down poses (handstand, headstand, cartwheel, flips), jumping,
-fast repetitive exercises, fine hand or finger gestures, touching specific body parts, hugging, picking up or using
-objects, furniture other than a chair (a bed or sofa is mimed on the floor).
+CANNOT DO: emotions and facial expressions, fast repetitive exercises, fine hand or finger gestures, touching
+specific body parts, hugging, picking up or using objects, furniture other than a chair (a bed or sofa is mimed on
+the floor).
 If the request is about any of those, reply with exactly: KEEP
 (KEEP means "no change". Prefer KEEP over guessing. Never invent an unrelated motion.)
 
 The request may come from another AI and may be long, mixing things you can do with things you cannot. Do the
-part that is supported and ignore the rest (for example "dance while jumping and touching your body" becomes just
+part that is supported and ignore the rest (for example "dance while touching your body" becomes just
 dancing). Use KEEP if nothing in the request is supported, or if the character is already doing exactly what
 was asked. Never copy the Currently line unless the request is the same as it.
 
@@ -95,16 +99,14 @@ EXAMPLES_STRICT = [
     ("A person stands upright.", "dance for me", "A person dances. [free]"),
     ("A person stands upright.", "wave hello", "A person waves with their right hand. [free]"),
     ("A person stands upright.",
-     "dance rhythmically by jumping up and down while waving arms and touching different parts of your body",
+     "dance rhythmically while waving arms and touching different parts of your body",
      "A person dances. [free]"),
     ("A person dances. [free]", "dance for me", "KEEP"),
     ("A person sits in a chair.", "sit down", "KEEP"),
     ("A person waves with their right hand. [free]", "bend over and touch your toes",
      "A person bends over and touches their toes. >> A person stands upright."),
-    ("A person stands upright.", "do a handstand", "KEEP"),
     ("A person stands upright.", "look sad and cry", "KEEP"),
     ("A person stands upright.", "hug yourself", "KEEP"),
-    ("A person stands upright.", "jump for joy", "KEEP"),
     ("A person stands upright.", "lie down on the bed", "A person lies down on the ground. @3 >> A person lies on the ground."),
     ("A person stands upright.", "turn towards him while crossing your arms", "A person crosses their arms."),
     ("A person stands upright.", "pick something up off the floor",
@@ -149,7 +151,6 @@ right hand; stretches their arms overhead; dances (activity).
 
 REPLY KEEP ONLY when the request is not a body movement at all: speech or greetings ("say hello"), facial expressions,
 emotions, clothing, things that are not there, or when the character is already doing exactly what was asked.
-Upside-down poses (handstand, headstand, cartwheel, flips) must become the nearest upright version, or KEEP.
 
 The request may come from another AI and may be long. Do the body-movement part and ignore the rest. You are told what the
 character is doing now. If the new request needs a transition (for example from sitting to standing), write it as ACTION THEN
@@ -163,7 +164,7 @@ EXAMPLES_FREE = [
     ("A person sits in a chair.", "get up", "A person stands up from a chair. >> A person stands upright."),
     ("A person stands upright.", "dance for me", "A person dances. [free]"),
     ("A person stands upright.", "wave hello", "A person waves with their right hand. [free]"),
-    ("A person stands upright.", "dance while jumping and touching different parts of your body", "A person dances. [free]"),
+    ("A person stands upright.", "dance while touching different parts of your body", "A person dances. [free]"),
     ("A person dances. [free]", "dance for me", "KEEP"),
     ("A person stands upright.", "bend over and keep your palms on the ground",
      "A person bends over and puts their hands on the floor. @2 >> A person stands bent forward with their hands on the floor."),
@@ -171,7 +172,6 @@ EXAMPLES_FREE = [
     ("A person stands upright.", "take a sip of your drink", "A person drinks from a cup. @3 >> A person stands upright."),
     ("A person stands upright.", "kneel down", "A person kneels on one knee."),
     ("A person stands upright.", "hug yourself", "A person wraps their arms around themselves. @3 >> A person stands upright."),
-    ("A person stands upright.", "do a handstand", "KEEP"),
     ("A person stands upright.", "look sad and cry", "KEEP"),
     ("A person stands upright.", "say hello", "KEEP"),
     ("A person stands upright.", "pick something up off the floor", "A person picks up an object from the floor. @3 >> A person stands upright."),
@@ -186,9 +186,10 @@ EXAMPLES_FREE = [
 # --------------------------------------------------------------------------- cleaning + checking
 _SUBJECT = re.compile(r"^(?:a|the)\s+(?:woman|girl|man|boy|lady|guy|female|male|character|avatar|figure)\b", re.I)
 _POSSESSIVE = re.compile(r"\b(?:her|his|hers)\b", re.I)
+# 28 Nov, D-29 (the owner): jump, handstand, headstand, cartwheel, flip(s), somersault and upside are no longer banned words, so a line
+# the model words with them is checked like any other line and sent (marked untested in run_request). Furniture stays (Phase 03.2).
 _BANNED = re.compile(
-    r"\b(?:woman|women|girl|man|men|boy|lady|guy|she|he|him|female|male|handstand|headstand|cartwheel|flip|"
-    r"flips|somersault|upside|jump|jumps|jumping|bed|couch|sofa|table|desk|--\w+)\b",
+    r"\b(?:woman|women|girl|man|men|boy|lady|guy|she|he|him|female|male|bed|couch|sofa|table|desk|--\w+)\b",
     re.I,
 )
 _FREE = re.compile(r"\[\s*free\s*\]", re.I)
@@ -263,7 +264,7 @@ def repair(raw):
         p = _SUBJECT.sub("A person", p)
         p = _POSSESSIVE.sub("their", p)
         p = _fix_subject(p)
-        # ARDY prompts must not contain names ("slaps Todd playfully"): any capitalised word after the first is a proper noun
+        # ARDY prompts must not contain names ("slaps Alex playfully"): any capitalised word after the first is a proper noun
         p = re.sub(r"(?<=\s)[A-Z][a-z]+\b", "someone", p)
         fixed.append(_fix_ending(" ".join(p.split())))
     return " >> ".join(x for x in fixed if x)
@@ -609,8 +610,8 @@ def selftest():
         ("A woman sits down. @3 >> A woman sits in her chair.", True),   # repaired
         ('"A person waves with their right hand. [free]"', True),
         ("Output: A person walks forward. [free]", True),
-        ("A person does a handstand.", False),
-        ("A person jumps up and down.", False),
+        ("A person does a handstand.", True),     # 28 Nov, D-29: freed (was False)
+        ("A person jumps up and down.", True),    # 28 Nov, D-29: freed (was False)
         ("A person lies down on a bed.", False),
         ("KEEP", True),
         ("keep.", True),
@@ -702,8 +703,8 @@ def selftest():
          f"A person stands up from a chair. >> {SP} ?? A person dances. @60 >> A person sits down. @3 >> A person sits in a chair."),
         ("A person waves with their right hand. @4 >> A person stands upright.", "A person waves with their right hand. @4 >> A person stands upright."),
     ]
-    scrubbed, _ = validate(repair("A person slaps Todd playfully with their right hand. @2 >> A person stands upright."), "A person stands upright.")
-    ok = scrubbed is not None and "Todd" not in scrubbed and "someone" in scrubbed
+    scrubbed, _ = validate(repair("A person slaps Alex playfully with their right hand. @2 >> A person stands upright."), "A person stands upright.")
+    ok = scrubbed is not None and "Alex" not in scrubbed and "someone" in scrubbed
     print(("ok  " if ok else "BAD ") + "names are scrubbed from prompts -> " + str(scrubbed))
     bad += (not ok)
     STAND0 = "A person stands upright."
@@ -731,14 +732,15 @@ def selftest():
         ("a table (within reach, ahead-right, a surface)", "KEEP"),
         ("there is a chair within reach, in front and to the left", "KEEP"),
         ("turn around", "A person turns around 180 degrees. @4 >> A person stands upright."),
-        ("jumping jacks", "A person bounces playfully. @4 >> A person stands upright."),
-        ("do some jumping jacks please", "A person bounces playfully. @4 >> A person stands upright."),
-        ("jump up and down", "A person bounces playfully. @4 >> A person stands upright."),
-        ("do a handstand", "KEEP"), ("hand stand", "KEEP"), ("do a cartwheel", "KEEP"), ("do a backflip", "KEEP"),
+        # 28 Nov, D-29: freed by the owner's decision; the fast path gives no answer, so the whole request goes to the model (was a bounce / KEEP)
+        ("jumping jacks", None),
+        ("do some jumping jacks please", None),
+        ("jump up and down", None),
+        ("do a handstand", None), ("hand stand", None), ("do a cartwheel", None), ("do a backflip", None),
         ("give a sarcastic response", "KEEP"), ("yell and push him away", "KEEP"), ("touch myself", "KEEP"),
         ("scream loudly", "KEEP"), ("reply to him", "KEEP"),
         ("turn around and give a sarcastic response", "A person turns around 180 degrees. @4 >> A person stands upright."),
-        ("walk towards Todd", "A person walks forward. @4 >> A person stands upright."),   # a walk at a person is short and ends
+        ("walk towards Alex", "A person walks forward. @4 >> A person stands upright."),   # a walk at a person is short and ends
         ("bounce playfully", None),
         ("kneel down", "A person kneels on one knee."),
         ("crouch down for me", "A person squats down."),
@@ -990,9 +992,10 @@ _INTENTS = [
     ("turn", re.compile(r"\b(?:turn|spin)(?:s|ning)?\s+around\b|\bface the other way\b", re.I)),
 ]
 # things the motion model cannot do: with no supported intent in the request, answer KEEP without asking the LLM
+# 28 Nov, D-29: jump, hop, handstand, headstand, cartwheel, flip and somersault are no longer declined (the owner's decision)
 _DECLINE = re.compile(
-    r"\b(?:jump\w*|hop\w*|clap\w*|flap\w*|nod\w*|smil\w*|frown\w*|laugh\w*|cry\w*|wink\w*|blink\w*|hug\w*|kiss\w*|"
-    r"spank\w*|handstand|headstand|cartwheel|flip\w*|somersault|look\w*|glanc\w*|stare\w*|tilt\w*|shak\w*)\b", re.I)
+    r"\b(?:clap\w*|flap\w*|nod\w*|smil\w*|frown\w*|laugh\w*|cry\w*|wink\w*|blink\w*|hug\w*|kiss\w*|"
+    r"spank\w*|look\w*|glanc\w*|stare\w*|tilt\w*|shak\w*)\b", re.I)
 # freedom mode declines only what is not a body movement (voice, face, eyes); everything physical is attempted
 _DECLINE_FREE = re.compile(
     r"\b(?:say|says|saying|speak\w*|talk\w*|tell\w*|greet\w*|hello|hi|introduc\w*|whisper\w*|sing\w*|smil\w*|frown\w*|"
@@ -1000,8 +1003,13 @@ _DECLINE_FREE = re.compile(
     r"respon\w*|repl(?:y|ies|ied)|answer\w*|yell\w*|scream\w*|shout\w*|sarcas\w*)\b|"
     r"\btouch\w*\s+(?:my|your|her|him|their)self\b|\bplay\w*\s+with\s+(?:my|your|her|him|their)self\b", re.I)
 # anything that makes the fast path untrustworthy when combined with an intent ("stand on one foot")
+# 28 Nov, D-29: written out in full (it was built from _DECLINE.pattern). It matches exactly the words it matched before, including
+# jump, hop, handstand, headstand, cartwheel, flip and somersault, so a mixed request ("stand up and jump") still goes to the model whole
+# instead of being cut to the part the fast path knows; only the declining of those words is gone (D-04: remove or loosen only).
 _BLOCKERS = re.compile(
-    _DECLINE.pattern[:-3] + r"|touch\w*|squeez\w*|lift\w*|rais\w*|foot|feet|legs?|toes?|tiptoe\w*|balanc\w*|"
+    r"\b(?:jump\w*|hop\w*|clap\w*|flap\w*|nod\w*|smil\w*|frown\w*|laugh\w*|cry\w*|wink\w*|blink\w*|hug\w*|kiss\w*|"
+    r"spank\w*|handstand|headstand|cartwheel|flip\w*|somersault|look\w*|glanc\w*|stare\w*|tilt\w*|shak\w*"
+    r"|touch\w*|squeez\w*|lift\w*|rais\w*|foot|feet|legs?|toes?|tiptoe\w*|balanc\w*|"
     r"lie|lying|lay|bed|couch|sofa|backward\w*|sideways|back up|don't|do not|not|never)\b", re.I)
 _NOD_RX = re.compile(r"\bnod(?:s|ded|ding)?\b", re.I)
 _NOD_BLOCK = re.compile(r"\b(?:don'?t|do not|not|never|stop|off|sleep\w*|dance|danc\w*|walk\w*|sit\w*)\b", re.I)
@@ -1115,7 +1123,7 @@ _CLAUSE_SPLIT = re.compile(r"\s*(?:,|;|\bthen\b|\band then\b|\bafter that\b|\ban
 
 def compose_clauses(request, current):
     """Rescue for a multi-part request the LLM gave up on (it answers KEEP when ONE part is unsupported): take each clause on its
-    own, keep the ones the fast path can do, and chain them in order. 'stand up and jump' -> just the stand-up.
+    own, keep the ones the fast path can do, and chain them in order. 'stand up and clap' -> just the stand-up.
     Returns a validated line, or None when no clause is something she can do."""
     clauses = [c.strip() for c in _CLAUSE_SPLIT.split((request or "").lower()) if c and c.strip()]
     if len(clauses) < 2:
@@ -1145,27 +1153,24 @@ def fast_path(request, current):
     t = " ".join((request or "").lower().replace("'", "'").split())
     if not t:
         return None
-    # "step forward towards Todd" / "come closer to me": a person is a target, not a direction the fast path
+    # "step forward towards Alex" / "come closer to me": a person is a target, not a direction the fast path
     # cannot express, so drop it; "closer/approach" becomes a short bounded walk.
     t = _APPROACH.sub("take two steps forward", t)
     if re.search(r"\bsteps?\b", t):
         t = _TOWARD_PERSON.sub("", t)
     elif _WALK_RX.search(t) and _TOWARD_PERSON.search(t) and not _STOP_RX.search(t):
-        # "walk towards Todd": a walk at a person is a short one (he is a few metres away), never an open-ended walk
+        # "walk towards Alex": a walk at a person is a short one (he is a few metres away), never an open-ended walk
         t = _TOWARD_PERSON.sub(" and stop", t)
     # The Senses plugin's scene description sometimes gets mistaken for a request by the action model
     # ("a chair (close, ahead-left)" made her sit down). Those are never movements.
     if _SCENE_NOTE.search(t):
         return "KEEP"
-    # Poses the motion model must never be asked for (the validator rejects them anyway): answer at once. Asking the LLM first cost 25-40 s per
-    # "jumping jacks" request in the first play test, and the rejected answer left the old dance running.
-    if _UNSAFE_REQ.search(t):
-        return "KEEP"
-    if _JUMPY.search(t):   # jumping about: a bounce is the closest thing she does well (the wording worked on the real model)
-        if posture(current) != "standing":
-            return "KEEP"
-        checked, _ = validate("A person bounces playfully. @4 >> A person stands upright.", current)
-        return checked
+    # 28 Nov, D-29: freed by the owner's decision. Before, an upside-down request answered KEEP here (the validator rejected the words) and a
+    # jump became "A person bounces playfully." (the "jumping jacks" play test). Now the whole request goes to the model, which words it
+    # as asked; run_request marks the line untested. The two names stay only for this hand-off: without it "hand stand" and "stand
+    # upside down" would reach the stand intent below and come back KEEP, a refusal by another route (D-04: remove or loosen only).
+    if _UNSAFE_REQ.search(t) or _JUMPY.search(t):
+        return None
     # "lie down" / "lay down on your back": the LLM used to answer KEEP to this more often than not, so it is a fixed line now.
     # Lying is on the ground where she stands (the motion model knows no furniture); "lie on the bed" is a walk to the bed first.
     # "nods", "nods enthusiastically": the verified idle nod (nod used to be declined outright while idle life nodded all day)
@@ -1178,7 +1183,16 @@ def fast_path(request, current):
         if where == "lying":
             return "KEEP"
         up = {"chair": "A person stands up from a chair. >> ", "floor": "A person stands up. >> "}.get(where, "")
-        checked, _ = validate(f"{up}A person lies down on the ground. @3 >> A person lies on the ground.", current)
+        # 21 Nov: "on your back" / "on your side" / "spread your legs" use the lab-verified wordings when there are any (lie.back,
+        # lie.spread, lie.side in verified_prompts.json); otherwise the one lying wording the model does reliably (face down)
+        lie = "A person lies down on the ground. @3 >> A person lies on the ground."
+        if re.search(r"\bspread\w*\b.*\blegs?\b|\blegs?\b.*\b(?:apart|open|spread)", t, re.I) and VERIFIED.get("lie.spread"):
+            lie = f"{VERIFIED['lie.spread']} @3 >> {VERIFIED['lie.spread']}"
+        elif re.search(r"\bon (?:your|her|their) back\b", t, re.I) and VERIFIED.get("lie.back"):
+            lie = f"{VERIFIED['lie.back']} @3 >> {VERIFIED['lie.back']}"
+        elif re.search(r"\bon (?:your|her|their) side\b", t, re.I) and VERIFIED.get("lie.side"):
+            lie = f"{VERIFIED['lie.side']} @3 >> {VERIFIED['lie.side']}"
+        checked, _ = validate(f"{up}{lie}", current)
         return checked
     # "walk away" / "storm off" / "leave the room": she has to turn her back on the user first, otherwise "walks forward" takes her toward them
     if _AWAY.search(t):
@@ -1667,7 +1681,7 @@ def resting_state(current):
     return _AT.sub("", parts[-1]).strip()
 
 
-_FACE_USER = re.compile(r"\b(?:turn|turns|turning|spin|spins)\b[^.]{0,30}?\bface\s+(?:todd|him|you|me|the user|towards?\s+(?:todd|him|you|me))\b|\bface\s+(?:todd|him|me|the user)\b|\blook(?:s)?\s+at\s+(?:todd|him|me|the user)\b", re.I)
+_FACE_USER = re.compile(r"\b(?:turn|turns|turning|spin|spins)\b[^.]{0,30}?\bface\s+(?:alex|him|you|me|the user|towards?\s+(?:alex|him|you|me))\b|\bface\s+(?:alex|him|me|the user)\b|\blook(?:s)?\s+at\s+(?:alex|him|me|the user)\b", re.I)
 
 
 def write_seat_hint(args, seat):
@@ -1683,9 +1697,9 @@ def write_seat_hint(args, seat):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(dict(seat, t=time.time()), f)
             if seat.get("kind") == "lie":
-                print(f"  (bed: {seat['name']}, top at {seat['top_y']} m; the lie-down is raised onto it)")
+                print(f"  (bed: {seat.get('name')}, top at {seat.get('top_y')} m; the lie-down is raised onto it)")
             else:
-                print(f"  (seat: {seat['name']} at {seat['seat_y']} m; the sit stops when her hips are down at {seat['hip_y']} m)")
+                print(f"  (seat: {seat.get('name')} at {seat.get('seat_y')} m; the sit stops when her hips are down at {seat.get('hip_y')} m)")
         elif os.path.exists(path):
             os.remove(path)
     except OSError as e:
@@ -1708,7 +1722,7 @@ def run_request(request, args, base, key):
             return True
     # distance and place requests ("come here", "take two steps back", "walk to the bed") become typed moves for the stream, planned from
     # where Senses says things are (world_moves.py). Only while she stands: from a chair the normal path stands her up first.
-    # "turn to face Todd": only a turn if he is not already in front of her (Senses knows where he is)
+    # "turn to face Alex": only a turn if he is not already in front of her (Senses knows where he is)
     if _FACE_USER.search(request) and posture(shown) == "standing" and world_moves is not None:
         world = world_moves.load_world(getattr(args, "world_file", None)) or {}
         user = world.get("user") or {}
@@ -1817,6 +1831,9 @@ def run_request(request, args, base, key):
             print(f"  (in her mood, {mood_style.describe(MOOD)}: {styled})")
             line = styled
     line = attach_fallbacks(line)
+    if _JUMPY.search(line) or _UNSAFE_REQ.search(line):
+        # 28 Nov, D-29, D-06, D-12: a freed motion is sent as asked and logged as untested (a try is only logged here; the tally is Phase 03.2)
+        print("  (untested: jump and upside-down motions were freed on 28 Nov (D-29); no rating yet)")
     print(f"  {line}")
     if not args.dry_run:
         write_prompt_file(args.prompt_file, line)
@@ -1908,6 +1925,8 @@ def main():
     p.add_argument("--idle-allow", default="", help="Idle groups that are normally left out because they travel, e.g. idle.pace")
     p.add_argument("--selftest", action="store_true", help="Test the validation rules (no LLM needed)")
     args = p.parse_args()
+    if vamrt_log is not None and not (args.selftest or args.ping):   # one log file per launch; the selftest and the
+        vamrt_log.start("prompter")                                  # launcher's --ping connection test are not launches
     if args.clear_cache and not args.no_cache:
         get_cache(args).clear()
         print("Translation cache emptied.")
@@ -1949,6 +1968,8 @@ def main():
                 line = input("> ").strip()
             except (EOFError, KeyboardInterrupt):
                 break
+            if line and vamrt_log is not None:
+                vamrt_log.note("> " + line)   # the console echoes typed text itself; this puts it in the log file
             if line.lower() in ("quit", "exit", "q"):
                 break
             if line:

@@ -1,0 +1,19 @@
+{
+  "values": {
+    "ModelsDirectory": "Whisper",
+    "Model": "hf:Systran/faster-whisper-small.en",
+    "Uri": "ws://localhost:9090",
+    "SelfHosted": "true",
+    "CompleteSentenceTimeout": "450",
+    "IncompleteSentenceTimeout": "1399",
+    "PartialTimeout": "1600",
+    "IgnoredUtterances": "...\nHmm\nHmm?\nHmm.\nMm-hmm.\nMm-\nOkay.\nYeah.\nHuh.\nHuh?\nUh-uh.\nUh-huh.\nUh huh.\nOh\nOh.\nOh!\nOh, uh-huh.\nahem\nThanks for watching!",
+    "ExtraSentences": "",
+    "MisheardWords": "0.22,0.4",
+    "InterruptionConfirmation": "5",
+    "VadFilter": "true",
+    "TranscriptionModel": "hf:voxta/faster-whisper-large-v3-turbo-int8",
+    "ReuseServerForTranscription": "true",
+    "Device": "cuda"
+  }
+}

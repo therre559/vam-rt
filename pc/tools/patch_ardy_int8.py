@@ -12,7 +12,7 @@ LLM2VecEncoder to honour that variable:
   * no PEFT adapter is loaded (already merged), the model is placed on the GPU by device_map (an 8-bit model cannot be .to()'d)
   * config._name_or_path is forced to meta-llama/Meta-Llama-3-8B-Instruct, which selects the Llama 3 instruction template in
     prepare_for_tokenization (transformers 5 no longer serialises that field, so the saved config does not carry it)
-Lynn's hand-patched wrapper (Nov 2026) did the same with two differences: it passed the hub id straight to the loader (so the
+The owner's hand-patched wrapper (Nov 2026) did the same with two differences: it passed the hub id straight to the loader (so the
 repo's llm2vec_config.json was not read - harmless, its values equal the defaults) and it never set _name_or_path, so prompts went
 in WITHOUT the Llama 3 user-turn header the reference encoder uses. ARDY_TEXT_ENCODER_INT8_RAW=1 reproduces that behaviour.
 Needs: pip install bitsandbytes (setup.bat does). Anchor-checked: nothing changes unless every anchor is found exactly once; the

@@ -25,13 +25,12 @@ Voxta (chat, voice, mood script) ──► motion prompter ──► ARDY stream
 - **Voxta scenario script** — the mood model (warmth, irritation, energy, comfort, hurt, arousal), action inference, voice-style tags, narration parsing.
 
 ## Requirements
-- Windows, VaM 1.22, Voxta (with the VaM plugin), an NVIDIA GPU: **24 GB** on one PC, or 8 GB + a second PC/GPU with 10 GB for the text encoder.
+- Windows, VaM 1.22, Voxta 1.13.2 or later (the portable version is recommended) with its VaM plugin, an NVIDIA GPU: **16 GB or more** on one PC (16 and 24 GB are tested, 12 GB is not), or 8 GB + a second PC/GPU with 10 GB for the text encoder.
 - An LLM endpoint for the prompter (OpenRouter key, or a local KoboldCpp / LM Studio). Voxta brings its own LLM and TTS.
-- Miniconda and Git. No compiler, no Hugging Face account.
+- Git. No compiler, no Hugging Face account. conda is used if you have it; otherwise the install script sets up Miniforge for your account.
 
 ## Install
-See [docs/INSTALL.md](docs/INSTALL.md). Short version: `pc\setup.bat` → install `Gingersnap559.VaMRT.1.var` → import the Voxta scenario →
-load the demo scene → `pc\Start_VaMRT.bat`.
+Start with `READ_ME_FIRST.txt`. Then [docs/INSTALL.md](docs/INSTALL.md), and [docs/FIRST_FIVE_MINUTES.md](docs/FIRST_FIVE_MINUTES.md) for the first session. Short version: unzip into `C:\VaMRT` → `pc\Install_VaMRT.bat` → set up Voxta and VaM by the guide's section 3 (it installs the `Gingersnap559.VaMRT` var, imports the character and the scenario, and loads the demo scene) → `pc\Start_VaMRT.bat`. On one PC never run `Start_Encoder.bat` as well.
 
 ## Credits and licences
 Scripts and plugins in this repo: MIT (see LICENSE). BVH Player: based on ElkVR / VRAdultFun 1.1.3, CC BY. ARDY: NVIDIA.

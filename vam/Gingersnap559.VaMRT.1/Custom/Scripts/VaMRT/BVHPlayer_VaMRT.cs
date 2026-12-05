@@ -54,6 +54,21 @@ namespace ElkVR {
 	  - Motion Request relay (writes a request file for the external motion server)
 	  - Defaults: Auto Reload on, Watch File preset to Saves/Animation/ardy/latest_vam.bvh (the file the ARDY stream writes)
 	  - Status warning when the play mode is loop or ping-pong while watching (a stalled stream would repeat its last chunk)
+	  - v6.5 (28 Nov): the root control now follows her every physics step, where it followed every half second and only beyond 5 cm
+	    (a jump of about 0.35 m twice a second at walking pace). The owner's test: "The jolt is timed exactly with the root controller
+	    jumping to her new position, not with each step"; with In Place off and "Root control follows her" unticked there was "no
+	    jolt at all on /walk 3 and /home", with and without heels, Shoe Helper and Attempt To Stay On Floor. Moves under 0.1 mm are
+	    skipped (rebaseMinMove): in a float32 model a motionless pose otherwise crept by rounding. Unticked, nothing follows, as
+	    before. Compile-checked and simulated until her walk check; what else rides with the root control is not established.
+	  - v6.4 (22 Nov): starting the stream while a clip from the last session was still held made her fly off and VaM report "physics
+	    corruption" (the new session starts at ARDY's origin; she inherited the old reference position and moved metres in one frame).
+	    A clip that starts more than 0.5 m from where the last one ended now starts where she stands. Same for /reset.
+	  - v6.3 (22 Nov): "Attempt To Stay On Floor" measured the ankle control 4.5 cm above the sole; a real ankle is ~7.5 cm up, so every
+	    heel strike was pushed 3 cm into the floor and the toes flipped up. Slider "Floor: ankle height above sole", default 0.075.
+	  - v6.2 (22 Nov): Soft Arms - hand and elbow hold springs turned down while the clip is not moving the hands (gravity, the
+	    armrest and her lap decide where they rest), ramped back to full the moment it does; v6.1: clip-interval average fix
+	  - v6.0 (21 Nov): starvation accounting (stalls, late swaps, clip interval, speed) in the status line and in
+	    Saves/PluginData/ardy_player.json once a second, so a hitching walk can be read instead of guessed at
 	*/
 
 public class BVHPlayer : MVRScript {
@@ -269,13 +284,16 @@ public class BVHPlayer : MVRScript {
     }
 
     bool discontinuity = false;
-    // v5.8: the root control follows her (re-based every half second, see RebaseRoot)
+    // v5.8: the root control follows her (re-based every half second, see RebaseRoot); since v6.5 it is every physics step
     JSONStorableBool uiFollowRoot;
     JSONStorableFloat uiFloorMaxDown;   // v5.9: how far below Height of Floor the stay-on-floor logic may push the control
+    JSONStorableFloat uiFloorAnkle;     // v6.3: how high the ankle control sits above the sole (the old constant 0.045 pushed the heel 3 cm into the floor)
     Vector3 rebase = Vector3.zero;
     Vector3 rootRest = Vector3.zero;
     bool rootRestSet = false;
-    float rebaseTimer = 0f;
+    // v6.5, 28 Nov: the smallest move of the root control, in metres (0.1 mm). Moving it every step with no limit let rounding
+    // residue creep a motionless pose in a float32 model (0.5 mm in two minutes); under 0.1 mm nothing moves, and no travel is lost.
+    const float rebaseMinMove = 0.0001f;
 
     // ---- Auto-reload / chaining (added for ARDY real-time use) ----
     JSONStorableString uiWatchFile;
@@ -297,11 +315,29 @@ public class BVHPlayer : MVRScript {
     // Chunk boundary smoothing (see ActivatePending): the pose that was showing when the last file ended,
     // the offset that hides any mismatch with the next file, and how long that offset has been fading.
     BvhTransform[] blendFrom = null;
+    int jumpCount = 0;                  // v6.4: clips that started far from where the last one ended (stream restarts, /reset)
     Quaternion[] fadeRot = null;
     Vector3[] fadePos = null;
     float fadeT = 0f;
     int clipsLoaded = 0;
     string lastError = "";
+    // v6.0: starvation accounting. A stall = the playing clip has ended, the queue is empty, and the stream is alive (a clip arrived in the
+    // last 5 s): she holds the last frame until the next file. Counted and timed here, shown in the status, and written once a second to
+    // Saves/PluginData/ardy_player.json so the stream can log it next to its own chunk timing.
+    // v6.2 soft arms: hands and elbows keep following the animation, but with the hold springs turned down whenever the clip is not
+    // moving the hands - so gravity, the armrest, her lap and the other arm decide where they rest, and ARDY's stiff "arms held out"
+    // poses relax on their own. The moment the clip moves a hand faster than the threshold, the springs ramp back to full (0.4 s).
+    JSONStorableBool uiSoftArms, uiSoftAuto;
+    JSONStorableFloat uiSoftMult, uiSoftSpeed;
+    float softBlend = 0f;                 // 0 = full springs, 1 = soft
+    float softSpeed = 0f, softFirmUntil = 0f;
+    Vector3 softLastL, softLastR; bool softHaveLast = false;
+    float[] softBase = null;              // the springs as the scene / joint config set them (lHand, rHand, lElbow, rElbow: pos, rot)
+    int stallCount = 0;
+    float stallSeconds = 0f, stallNow = 0f, lastClipAt = -100f, statusWriteAt = 0f;
+    int swaps = 0, swapsLate = 0;   // clip swaps, and swaps that happened after a stall (the clip was late)
+    bool starving = false;
+    float lastSwapAt = -1f, swapIntervalSum = 0f; int swapIntervalN = 0;
     List<BvhFile> pendingQueue = new List<BvhFile>();
     const int maxQueue = 3;   // if playback falls this far behind, the oldest chunk is dropped
     string lastContent = null;
@@ -330,6 +366,7 @@ public class BVHPlayer : MVRScript {
                     if(nb.nFrames > 0) {
                         lastContent = content;
                         clipsLoaded++;
+                        lastClipAt = Time.time;
                         lastError = "";
                         pendingQueue.Add(nb);
                         while(pendingQueue.Count > maxQueue)
@@ -339,17 +376,62 @@ public class BVHPlayer : MVRScript {
             }
             catch(Exception e) { lastError = e.Message; /* retry on next poll */ }
         }
+        // v6.0: are we starving? (clip over, nothing queued, stream alive)
+        bool ended = bvh != null && playing && !reverse && frame >= bvh.nFrames - 1;
+        bool alive = Time.time - lastClipAt < 5f;
+        // in play mode "once" the player sets playing=false the moment the clip runs out, so "clip over" is either state
+        if(bvh != null && (ended || !playing) && pendingQueue.Count == 0 && alive) {
+            if(!starving) { starving = true; stallCount++; stallNow = 0f; }
+            stallNow += Time.deltaTime;
+            stallSeconds += Time.deltaTime;
+        }
         // Swap in at the end of the current clip (or immediately if idle).
-        if(pendingQueue.Count > 0 && (bvh == null || !playing || (!reverse && frame >= bvh.nFrames - 1)))
+        if(pendingQueue.Count > 0 && (bvh == null || !playing || ended)) {
+            if(starving) swapsLate++;
+            starving = false;
+            swaps++;
+            if(lastSwapAt >= 0f && Time.time - lastSwapAt < 3f) { swapIntervalSum += Time.time - lastSwapAt; swapIntervalN++; }  // streaming swaps only, not the gap before the stream started
+            lastSwapAt = Time.time;
             ActivatePending();
+        }
+        if(Time.time >= statusWriteAt) {
+            statusWriteAt = Time.time + 1f;
+            WritePlayerStatus();
+        }
 
-        SetWatchStatus(string.Format("Clips loaded: {0} | queued: {1} | playing: {2}{3}{4}", clipsLoaded, pendingQueue.Count,
-            playing ? "yes" : "no", string.IsNullOrEmpty(lastError) ? "" : " | LAST ERROR: " + lastError,
+        SetWatchStatus(string.Format("Clips loaded: {0} | queued: {1} | playing: {2} | stalls: {3} ({4:0.0} s total, {5} of {6} swaps late, clip every {7:0.00} s){8}{9}",
+            clipsLoaded, pendingQueue.Count, playing ? "yes" : "no", stallCount, stallSeconds, swapsLate, swaps,
+            swapIntervalN > 0 ? swapIntervalSum / swapIntervalN : 0f,
+            string.IsNullOrEmpty(lastError) ? "" : " | LAST ERROR: " + lastError,
             (loopPlay || pingpongPlay) ? " | WARNING: play mode is loop/ping-pong, so a stalled stream would repeat its last chunk; use once" : ""));
     }
 
+    // v6.0: the same numbers for the stream (it logs them beside its own timing). Saves/PluginData needs no confirmation dialog.
+    void WritePlayerStatus() {
+        try {
+            var jc = new JSONClass();
+            jc["t"].AsFloat = Time.time;
+            jc["clips"].AsInt = clipsLoaded;
+            jc["queued"].AsInt = pendingQueue.Count;
+            jc["playing"].AsBool = playing;
+            jc["stalls"].AsInt = stallCount;
+            jc["stall_s"].AsFloat = stallSeconds;
+            jc["stall_now_s"].AsFloat = starving ? stallNow : 0f;
+            jc["swaps"].AsInt = swaps;
+            jc["swaps_late"].AsInt = swapsLate;
+            jc["jumps"].AsInt = jumpCount;
+            jc["swap_interval_s"].AsFloat = swapIntervalN > 0 ? swapIntervalSum / swapIntervalN : 0f;
+            jc["speed_pct"].AsFloat = uiAnimationSpeed != null ? uiAnimationSpeed.val : 0f;
+            jc["frame_time_s"].AsFloat = frameTime;
+            jc["frames_per_clip"].AsInt = bvh != null ? bvh.nFrames : 0;
+            jc["fps"].AsFloat = Time.deltaTime > 0f ? 1f / Time.deltaTime : 0f;
+            SuperController.singleton.SaveJSON(jc, "Saves/PluginData/ardy_player.json");
+        }
+        catch(Exception) { }
+    }
+
     void SetWatchStatus(string text) {
-        text = "[v5.9] storable ID: " + storeId + " | " + text;
+        text = "[v6.5] storable ID: " + storeId + " | " + text;
         if(uiWatchStatus != null && uiWatchStatus.val != text)
             uiWatchStatus.SetVal(text);
     }
@@ -430,11 +512,35 @@ public class BVHPlayer : MVRScript {
             oldLast = bvh.ReadFrame(bvh.nFrames - 1);
             oldPrev = bvh.ReadFrame(bvh.nFrames - 2);
         }
+        // v6.4: a new clip that starts metres away from where the old one ended is not a continuation: the stream was restarted
+        // (ARDY is back at its origin while the clip held here is from the last session, where she had walked off), or /reset, or a
+        // recovery. Inheriting the old reference position then moves her hips that far in ONE frame - she flies across the scene and
+        // VaM reports "physics corruption ... AutoCollider invalid joint position". Such a clip starts where she stands instead.
+        bool jumped = false;
+        if(uiChain.val && uiChainWorld.val && bvh != null && bvh.nFrames > 0 && nb.nFrames > 0) {
+            float jump = RootJump(bvh, nb, skip);
+            if(jump > 0.5f) {
+                jumped = true;
+                jumpCount++;
+                SuperController.LogMessage("BVH Player: the stream restarted " + jump.ToString("0.0") + " m from where she is (new session or /reset). Keeping her where she stands.");
+            }
+        }
         if(uiChain.val && bvh != null && bvh.nFrames > 0)
-            ChainTranslation(bvh, nb, skip, uiChainWorld.val);
+            ChainTranslation(bvh, nb, skip, uiChainWorld.val && !jumped);
         bvh = nb;
         frame = skip;
-        if(seamless) {
+        if(seamless && jumped) {
+            // the pose may differ too (she was mid-step, the new session starts standing): fade the rotations, but never the positions
+            // (those are the jump) and no in-between frame (it would mix two reference positions)
+            blendFrom = null;
+            elapsed = 0;
+            PrepareFade(oldPrev, oldLast, nb.ReadFrame(skip));
+            if(fadePos != null) {
+                for(int i = 0; i < fadePos.Length; i++)
+                    fadePos[i] = Vector3.zero;
+            }
+        }
+        else if(seamless) {
             // The old clip's last frame and the new clip's first frame are one frame apart in time.
             // Spend one frame interval moving from one to the other, so no motion is skipped and
             // every chunk plays for its full length. The time already elapsed carries over.
@@ -454,6 +560,25 @@ public class BVHPlayer : MVRScript {
         reverse = false;
         playing = true;
         UpdateUI();
+    }
+
+    // Horizontal distance between the old clip's last root position and the new clip's first, in the files' own coordinates.
+    // Consecutive stream clips are one frame apart (a few cm, 15 cm at a run).
+    float RootJump(BvhFile prev, BvhFile next, int skip) {
+        var last = prev.ReadFrame(prev.nFrames - 1);
+        var first = next.ReadFrame(skip);
+        foreach(var a in last) {
+            if(!a.bone.hasPosition || !a.bone.isHipBone)
+                continue;
+            foreach(var b in first) {
+                if(b.bone.hasPosition && b.bone.isHipBone) {
+                    Vector3 d = b.position - a.position;
+                    d.y = 0f;
+                    return d.magnitude;
+                }
+            }
+        }
+        return 0f;
     }
 
     // If the new clip does not start exactly where the old one was heading, remember the mismatch
@@ -707,6 +832,18 @@ public class BVHPlayer : MVRScript {
                 }, "bvh", prevFolder, false);
             });
             CreateToggle(uiAutoReload, true);
+            uiSoftArms = new JSONStorableBool("Soft Arms (relax hands when the clip is not moving them)", false);
+            RegisterBool(uiSoftArms);
+            CreateToggle(uiSoftArms, true);
+            uiSoftAuto = new JSONStorableBool("Soft Arms: firm while the hands move", true);
+            RegisterBool(uiSoftAuto);
+            CreateToggle(uiSoftAuto, true);
+            uiSoftMult = new JSONStorableFloat("Soft Arms: spring fraction", 0.12f, 0.0f, 1.0f, true, true);
+            RegisterFloat(uiSoftMult);
+            CreateSlider(uiSoftMult, true);
+            uiSoftSpeed = new JSONStorableFloat("Soft Arms: hand speed that counts as moving (m/s)", 0.35f, 0.05f, 1.5f, true, true);
+            RegisterFloat(uiSoftSpeed);
+            CreateSlider(uiSoftSpeed, true);
             CreateToggle(uiChain);
             CreateToggle(uiChainWorld, true);
             CreateSlider(uiChainSkip, true);
@@ -899,6 +1036,45 @@ public class BVHPlayer : MVRScript {
                 }
 			}
 		}
+    }
+
+    void SoftArms() {
+        if(uiSoftArms == null || lHandController == null || rHandController == null || lElbowController == null || rElbowController == null)
+            return;
+        var ctl = new FreeControllerV3[] { lHandController, rHandController, lElbowController, rElbowController };
+        bool want = uiSoftArms.val && bvh != null && playing;
+        if(want && uiSoftAuto.val) {
+            // how fast the CLIP moves the hands: the control transforms are where the player just put them (Update), so their motion
+            // is the animation's, not the physics'
+            Vector3 l = lHandController.transform.position, r = rHandController.transform.position;
+            if(softHaveLast && Time.fixedDeltaTime > 0f) {
+                float sp = Mathf.Max((l - softLastL).magnitude, (r - softLastR).magnitude) / Time.fixedDeltaTime;
+                softSpeed = Mathf.Lerp(softSpeed, sp, 0.25f);
+            }
+            softLastL = l; softLastR = r; softHaveLast = true;
+            if(softSpeed > uiSoftSpeed.val)
+                softFirmUntil = Time.time + 0.6f;      // keep them firm a little past the last fast frame, so a gesture completes
+            if(Time.time < softFirmUntil)
+                want = false;
+        }
+        if(!uiSoftArms.val) { softHaveLast = false; }
+        if(softBase == null || !uiSoftArms.val) {
+            // (re)learn the full-strength springs whenever soft arms are off or nothing is remembered yet: the joint config or the
+            // scene owns them then. Taken only while the arms are fully firm, so a soft value is never remembered as the base.
+            if(softBlend <= 0.001f || softBase == null) {
+                softBase = new float[8];
+                for(int i = 0; i < 4; i++) { softBase[2 * i] = ctl[i].RBHoldPositionSpring; softBase[2 * i + 1] = ctl[i].RBHoldRotationSpring; }
+            }
+            if(!uiSoftArms.val) { softBlend = 0f; return; }
+        }
+        float target = want ? 1f : 0f;
+        float rate = Time.fixedDeltaTime / (want ? 0.8f : 0.4f);   // relax over 0.8 s, firm up over 0.4 s
+        softBlend = Mathf.MoveTowards(softBlend, target, rate);
+        float mult = Mathf.Lerp(1f, Mathf.Max(0.02f, uiSoftMult.val), softBlend);
+        for(int i = 0; i < 4; i++) {
+            ctl[i].RBHoldPositionSpring = softBase[2 * i] * mult;
+            ctl[i].RBHoldRotationSpring = softBase[2 * i + 1] * mult;
+        }
     }
 
     void FixedUpdate() {
@@ -1173,8 +1349,8 @@ public class BVHPlayer : MVRScript {
 					float lowestoffset = Mathf.Min(
 												lToeController.followWhenOff.position.y - 0.02f - uifloorheight.val,
 												rToeController.followWhenOff.position.y - 0.02f - uifloorheight.val,
-												lFootController.followWhenOff.position.y - 0.045f - uifloorheight.val,
-												rFootController.followWhenOff.position.y - 0.045f - uifloorheight.val,
+												lFootController.followWhenOff.position.y - uiFloorAnkle.val - uifloorheight.val,
+												rFootController.followWhenOff.position.y - uiFloorAnkle.val - uifloorheight.val,
 												lHipController.followWhenOff.position.y - 0.07f - uifloorheight.val,
 												rHipController.followWhenOff.position.y - 0.07f - uifloorheight.val,
 												lKneeController.followWhenOff.position.y - 0.025f - uifloorheight.val,
@@ -1611,10 +1787,7 @@ public class BVHPlayer : MVRScript {
 				rKneeController.transform.Rotate(uikneexrotate.val, 0.0f, 0.0f, Space.Self);
 				lFootController.transform.Rotate(uifootxrotate.val, 0.0f, 0.0f, Space.Self);
 				rFootController.transform.Rotate(uifootxrotate.val, 0.0f, 0.0f, Space.Self);
-				
-
-				
-				
+			SoftArms();   // v6.2: after the joint config, which would otherwise put the full springs back every step
         }
         catch(Exception e) {
             SuperController.LogError("Fixed Update: " + e);
@@ -1632,24 +1805,23 @@ public class BVHPlayer : MVRScript {
     // v5.8: move the root control to where her hips are and take the same offset off every controller, so nothing on screen
     // moves. Horizontal only; the floor logic keeps the height. basecontrolpos moves with it (the stay-on-floor code puts the
     // control back there every physics step).
+    // v6.5 (28 Nov): this now runs every physics step, with no timer and no 5 cm test, so each move is her hips' travel in one step
+    // (about 1 cm at walking pace) and not a jump of about 0.35 m twice a second (the owner: the jolt "is timed exactly with the root
+    // controller jumping to her new position"). Only a move under rebaseMinMove is skipped; what is skipped goes with the next move.
     void RebaseRoot(Vector3 pivotPos) {
         if(uiFollowRoot == null || !uiFollowRoot.val || !rootRestSet || personController == null || !bones.ContainsKey("hip"))
             return;
-        rebaseTimer += Time.fixedDeltaTime;
-        if(rebaseTimer < 0.5f)
-            return;
-        rebaseTimer = 0f;
         Vector3 hipLocal = bones["hip"].position - pivotPos - rebase;      // where the hip controller is, in the control's frame
         Vector3 d = hipLocal - rootRest;
         d.y = 0f;
-        if(d.sqrMagnitude < 0.05f * 0.05f)
+        if(d.sqrMagnitude < rebaseMinMove * rebaseMinMove)
             return;
         Vector3 world = personController.transform.rotation * d;
         personController.transform.position = personController.transform.position + world;
         basecontrolpos = basecontrolpos + world;
         rebase = rebase + d;
         // the controllers were placed a moment ago without this offset: take it off now, in the same physics step, so the
-        // body never sees the control's jump (0.4 m after half a second of walking)
+        // body never sees the control's move (since v6.5 one physics step of travel; it was 0.4 m after half a second of walking)
         foreach(var item in cnameToBname) {
             FreeControllerV3 c;
             if(controllerMap.TryGetValue(item.Key, out c))
@@ -1753,6 +1925,8 @@ public class BVHPlayer : MVRScript {
 		RegisterFloat(uipostheightoffset);
 		uiFloorMaxDown = new JSONStorableFloat("Floor: max lowering (m)", 0.08f, 0.0f, 0.5f, true, true);
 		RegisterFloat(uiFloorMaxDown);
+		uiFloorAnkle = new JSONStorableFloat("Floor: ankle height above sole (m)", 0.075f, 0.02f, 0.14f, true, true);
+		RegisterFloat(uiFloorAnkle);
 
 		uishoulderxrotate = new JSONStorableFloat("Shoulder X Rotation", 0.0f, -90.0f, 90.0f, true, true);
 		RegisterFloat(uishoulderxrotate);
@@ -1969,6 +2143,7 @@ public class BVHPlayer : MVRScript {
 		CreateSlider(uifloorheight, false);
 		CreateSlider(uipostheightoffset, false);
 		CreateSlider(uiFloorMaxDown, false);
+		CreateSlider(uiFloorAnkle, false);
 				
 		CreateToggle(uicustomweights, true);
 		CreateSlider(uicustombodyweight, true);
